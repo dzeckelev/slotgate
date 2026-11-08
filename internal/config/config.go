@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -166,15 +167,15 @@ func (c Config) Validate() error {
 	if err := validateUpstream(c.Upstream); err != nil {
 		return err
 	}
-	if c.Capacity <= 0 {
-		return fmt.Errorf("capacity must be > 0, got %v", c.Capacity)
+	if !isFinite(c.Capacity) || c.Capacity <= 0 {
+		return fmt.Errorf("capacity must be finite and > 0, got %v", c.Capacity)
 	}
-	if c.DefaultWeight < 0 {
-		return fmt.Errorf("default_weight must be >= 0, got %v", c.DefaultWeight)
+	if !isFinite(c.DefaultWeight) || c.DefaultWeight < 0 {
+		return fmt.Errorf("default_weight must be finite and >= 0, got %v", c.DefaultWeight)
 	}
 	for model, w := range c.Weights {
-		if w < 0 {
-			return fmt.Errorf("weights[%q] must be >= 0, got %v", model, w)
+		if !isFinite(w) || w < 0 {
+			return fmt.Errorf("weights[%q] must be finite and >= 0, got %v", model, w)
 		}
 	}
 	if c.Starts.PerMinute <= 0 {
@@ -213,11 +214,13 @@ func validateListen(addr string) error {
 	if err != nil {
 		return fmt.Errorf("invalid listen address %q: %w", addr, err)
 	}
-	if host == "" {
-		return nil // all interfaces, e.g. ":8790"
-	}
+	// Validate the port for every address, including the ":8790" form that
+	// binds all interfaces; otherwise a bad port only fails later in net.Listen.
 	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 		return fmt.Errorf("invalid listen port in %q: %w", addr, err)
+	}
+	if host == "" {
+		return nil // all interfaces, e.g. ":8790"
 	}
 	return nil
 }
@@ -234,6 +237,12 @@ func validateUpstream(raw string) error {
 		return fmt.Errorf("upstream URL %q must include a host", raw)
 	}
 	return nil
+}
+
+// isFinite reports whether f is neither NaN nor an infinity. NaN compares
+// false against every bound, so callers must reject it before range checks.
+func isFinite(f float64) bool {
+	return !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
 // IsNotExist reports whether err means the config file was absent.
