@@ -104,21 +104,39 @@ func (p *Proxy) forward(ctx context.Context, req *http.Request) (*http.Response,
   Cancellation and deadlines then flow explicitly through the call chain.
 - **In a handler, derive from `r.Context()`.** That is what makes a client disconnect
   release the request's slot (RESEARCH.md §5.2).
-- **Always `defer cancel()` immediately after `context.WithTimeout`/`WithCancel`.**
-  A leaked cancel leaks a timer and a parent-child link.
+- **`defer cancel()` immediately after `context.WithTimeout`/`WithCancel`.** A leaked
+  cancel leaks a timer and a parent-child link.
+- **If the context must outlive the function that created it, do not defer — name the
+  new owner and make that owner call `cancel()` on every path.** Returning a release
+  function is the usual form; the deferred rule does not apply to a hand-off.
 - **Give the upstream request its own context derived from the client's.** slotgate
   must cancel upstream when the client goes away so the provider frees its slot.
 - **Do not document that cancellation returns `ctx.Err()`.** That is implied. Document
   it only when the function returns something else or has a second lifetime control.
 
 ```go
-func (g *Gate) Acquire(ctx context.Context, weight int64) (func(), error) {
+// Acquire holds a slot for as long as the caller needs it, so the derived context
+// outlives this call: the returned release is the new owner of cancel.
+func (g *Gate) Acquire(ctx context.Context, weight int64) (release func(), err error) {
 	ctx, cancel := context.WithTimeout(ctx, g.wait)
 	if err := g.sem.Acquire(ctx, weight); err != nil {
-		cancel()
+		cancel() // hand-off did not happen; we still own it here
 		return nil, fmt.Errorf("acquire %d slot: %w", weight, err)
 	}
+	// Cancelling now is safe: the token is already held, so the derived context
+	// is no longer needed for the acquire itself.
 	return func() { cancel(); g.sem.Release(weight) }, nil
+}
+
+// Callers own the release and must always run it, typically with defer.
+func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
+	release, err := h.gate.Acquire(r.Context(), 2)
+	if err != nil {
+		http.Error(w, "queue wait cancelled", http.StatusRequestTimeout)
+		return
+	}
+	defer release()
+	// ... proxy the request ...
 }
 ```
 
