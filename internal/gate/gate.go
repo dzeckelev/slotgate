@@ -13,6 +13,7 @@ package gate
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 )
@@ -36,6 +37,9 @@ type Options struct {
 	Logger *slog.Logger
 	// Admitter, when non-nil, must admit the request before it is forwarded.
 	Admitter admitter
+	// Slots reports the weighted budget for /slots. A nil Slots serves no
+	// /slots route; when set, the report is never admitted.
+	Slots func() Slots
 	// Weight resolves the scaled slot weight of a request. It must return 0
 	// for requests that must not queue, such as GETs and bodies without a
 	// model. A nil Weight treats every request as weight 0, i.e. unlimited.
@@ -48,6 +52,7 @@ type Handler struct {
 	proxy    http.Handler
 	logger   *slog.Logger
 	admitter admitter
+	slots    func() Slots
 	weight   func(r *http.Request) int64
 }
 
@@ -65,12 +70,24 @@ func New(opt Options) *Handler {
 		proxy:    opt.Proxy,
 		logger:   logger,
 		admitter: opt.Admitter,
+		slots:    opt.Slots,
 		weight:   weight,
 	}
 }
 
 // ServeHTTP implements http.Handler.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// /slots is local state: every method is answered here so a non-GET can
+	// never fall through to the proxy and reach the provider.
+	if r.URL.Path == "/slots" && h.slots != nil {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		h.report(w)
+		return
+	}
 	if bypass(r.URL.Path) {
 		h.proxy.ServeHTTP(w, r)
 		return
@@ -113,8 +130,26 @@ func (h *Handler) abort(w http.ResponseWriter, r *http.Request, err error) {
 	w.WriteHeader(http.StatusRequestTimeout)
 }
 
+// report answers /slots with the current weighted budget. It is never admitted,
+// so it answers while the budget is saturated (RESEARCH.md section 8).
+func (h *Handler) report(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	// A failed write means the client went away; there is nothing left to do
+	// and the request holds no capacity.
+	_ = json.NewEncoder(w).Encode(h.slots())
+}
+
 // bypass reports whether path is served without admission. /v1/models must
 // answer while the slot budget is saturated (RESEARCH.md section 4).
 func bypass(path string) bool {
 	return path == "/v1/models"
+}
+
+// Slots reports the weighted budget: the scaled capacity, the weight currently
+// in use and the number of callers waiting for it. It is served at /slots
+// (RESEARCH.md section 8).
+type Slots struct {
+	Capacity int64 `json:"capacity"`
+	InUse    int64 `json:"in_use"`
+	Queued   int64 `json:"queued"`
 }

@@ -247,3 +247,84 @@ func (r *recordingSlots) acquired() []int64 {
 	defer r.mu.Unlock()
 	return append([]int64(nil), r.got...)
 }
+
+// TestSlotsReportIsNotAdmitted covers the /slots surface: it answers with the
+// pool's budget and is never admitted, so it works while the budget is full.
+func TestSlotsReportIsNotAdmitted(t *testing.T) {
+	admitter := &fakeAdmitter{hold: make(chan struct{})}
+	defer close(admitter.hold)
+	var proxied atomic.Int64
+
+	h := New(Options{
+		Proxy:    okProxy(&proxied),
+		Admitter: admitter,
+		Slots:    func() Slots { return Slots{Capacity: 10, InUse: 6, Queued: 2} },
+		Weight:   func(*http.Request) int64 { return 4 },
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/slots", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /slots status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if got, want := rec.Header().Get("Content-Type"), "application/json"; got != want {
+		t.Errorf("GET /slots Content-Type = %q, want %q", got, want)
+	}
+	if got, want := rec.Body.String(), `{"capacity":10,"in_use":6,"queued":2}`+"\n"; got != want {
+		t.Errorf("GET /slots body = %q, want %q", got, want)
+	}
+	if got := admitter.admitted(); len(got) != 0 {
+		t.Errorf("GET /slots admitted weights = %v, want none", got)
+	}
+	if got := proxied.Load(); got != 0 {
+		t.Errorf("GET /slots proxy calls = %d, want 0", got)
+	}
+}
+
+// TestSlotsRouteAbsentWithoutSlots keeps the handler usable without a pool: the
+// route is not served, so /slots falls through like any other path.
+func TestSlotsRouteAbsentWithoutSlots(t *testing.T) {
+	var proxied atomic.Int64
+	h := New(Options{Proxy: okProxy(&proxied)})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/slots", nil))
+
+	if got, want := proxied.Load(), int64(1); got != want {
+		t.Errorf("GET /slots proxy calls without Slots = %d, want %d", got, want)
+	}
+	if got := rec.Header().Get("Content-Type"); got == "application/json" {
+		t.Errorf("GET /slots Content-Type = %q, want not a JSON report", got)
+	}
+}
+
+// TestSlotsNonGetNeverReachesProxy keeps every non-GET method on /slots local:
+// the route reports slotgate's own state, so a POST or HEAD must be answered
+// with 405 rather than forwarded to the provider as /v1/slots with the client's
+// Authorization header.
+func TestSlotsNonGetNeverReachesProxy(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete} {
+		var proxied atomic.Int64
+		admitter := &fakeAdmitter{}
+		h := New(Options{
+			Proxy:    okProxy(&proxied),
+			Admitter: admitter,
+			Slots:    func() Slots { return Slots{Capacity: 10} },
+			Weight:   func(*http.Request) int64 { return 4 },
+		})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, "/slots", nil))
+
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s /slots status = %d, want %d", method, rec.Code, http.StatusMethodNotAllowed)
+		}
+		if got, want := rec.Header().Get("Allow"), http.MethodGet; got != want {
+			t.Errorf("%s /slots Allow = %q, want %q", method, got, want)
+		}
+		if got := proxied.Load(); got != 0 {
+			t.Errorf("%s /slots proxy calls = %d, want 0", method, got)
+		}
+		if got := admitter.admitted(); len(got) != 0 {
+			t.Errorf("%s /slots admitted weights = %v, want none", method, got)
+		}
+	}
+}

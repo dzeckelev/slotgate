@@ -1,7 +1,7 @@
 // Command slotgate is a local weighted-concurrency gate in front of an
 // OpenAI-compatible provider. It streams /v1 requests through to the upstream
-// unchanged; the weighted semaphore, start bucket, retries and /slots arrive in
-// later issues.
+// unchanged; the weighted semaphore and start bucket admit them, and retries
+// arrive in a later issue.
 package main
 
 import (
@@ -22,6 +22,7 @@ import (
 
 	"slotgate/internal/config"
 	"slotgate/internal/gate"
+	"slotgate/internal/limiter"
 	"slotgate/internal/proxy"
 )
 
@@ -67,7 +68,13 @@ func run(args []string, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("parse upstream %q: %w", cfg.Upstream, err)
 	}
-	handler := newHandler(upstream, logger)
+	// One pool for the whole process: the local weighted budget is the source
+	// of truth for concurrency (RESEARCH.md section 2.3).
+	pool, err := limiter.NewPool(table.Capacity())
+	if err != nil {
+		return err
+	}
+	handler := newHandler(upstream, logger, pool, cfg.Starts)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -129,18 +136,34 @@ func newLogger(cfg config.Log, w io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(w, opts))
 }
 
-// newHandler builds slotgate's HTTP surface: liveness, the admission gate and
-// the pass-through proxy. The gate runs with no admitter until the weighted
-// semaphore (#3) exists: limiter.NewGate is the implementation that plugs in,
-// and #7 supplies the model to weight function.
-func newHandler(upstream *url.URL, logger *slog.Logger) http.Handler {
+// newHandler builds slotgate's HTTP surface: liveness, the slots report, the
+// admission gate and the pass-through proxy. Admission chains the limits in
+// RESEARCH.md section 5.4 order, a start token then the weighted slot; the gate
+// defers the release until the response body has been streamed or closed
+// (section 5.1). #7 supplies the model-to-weight function, so weight stays 0
+// (unlimited) until then.
+func newHandler(upstream *url.URL, logger *slog.Logger, pool *limiter.Pool, starts config.Starts) http.Handler {
 	proxied := proxy.New(proxy.Config{Upstream: upstream, Logger: logger})
+	bucket, err := limiter.New(starts.PerMinute, starts.Burst)
+	if err != nil {
+		// Config validation rejects these values; fail loudly at startup.
+		panic(err)
+	}
+	admitter := limiter.NewGate(bucket, pool)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, "ok")
 	})
+	mux.Handle("/slots", gate.New(gate.Options{
+		Proxy:    proxied,
+		Logger:   logger,
+		Admitter: admitter,
+		Slots: func() gate.Slots {
+			return gate.Slots{Capacity: pool.Capacity(), InUse: pool.InUse(), Queued: pool.Waiting()}
+		},
+	}))
 	// Never log headers: the Authorization value is a secret slotgate must not see.
-	mux.Handle("/v1/", gate.New(gate.Options{Proxy: proxied, Logger: logger}))
+	mux.Handle("/v1/", gate.New(gate.Options{Proxy: proxied, Logger: logger, Admitter: admitter}))
 	return mux
 }
