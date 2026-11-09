@@ -128,6 +128,114 @@ Env overrides (applied after the file):
 slotgate forwards the client's `Authorization` header and never reads, stores or logs
 it; configuration contains no secrets.
 
+## Install as a systemd user unit
+
+slotgate is a single-user local process: run it under your own account, not as root
+(RESEARCH.md section 10). The unit in the repository is
+[deploy/slotgate.service](deploy/slotgate.service).
+
+```sh
+# 1. Build and install the binary. The unit runs %h/.local/bin/slotgate.
+go build -o ~/.local/bin/slotgate ./cmd/slotgate
+
+# 2. Install the config. A missing file is not an error (the defaults apply), but
+#    an installed file is where tuning lives.
+mkdir -p ~/.config/slotgate
+cp slotgate.example.yaml ~/.config/slotgate/config.yaml
+
+# 3. Install and start the unit.
+mkdir -p ~/.config/systemd/user
+cp deploy/slotgate.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now slotgate.service
+
+# 4. Verify. Both endpoints answer without consuming a slot.
+curl -s http://127.0.0.1:8790/healthz         # ok
+curl -s http://127.0.0.1:8790/slots           # JSON budget report
+journalctl --user -u slotgate.service -f      # structured request logs
+```
+
+The unit takes the config path from `Environment=SLOTGATE_CONFIG=...`, which defaults
+to `~/.config/slotgate/config.yaml`; pass `--config PATH` in `ExecStart=` instead if
+you prefer an argv path. It restarts on failure (`Restart=on-failure`) and logs to the
+journal, which collects the stderr logger. `systemctl --user enable` also needs a login
+session for `--user` units, so `loginctl enable-linger "$USER"` keeps slotgate running
+after logout.
+
+The unit binds whatever `listen` the config names, and the shipped default is
+`127.0.0.1:8790`. Keep it on loopback: the proxy forwards your provider key to
+whatever it can reach, so anything else would expose that key path to another host.
+
+Check the unit before enabling it:
+
+```sh
+systemd-analyze --user verify deploy/slotgate.service
+```
+
+`systemd-analyze verify` fails with `Command ... is not executable` until step 1 has
+put the binary at `~/.local/bin/slotgate`; that is a missing-binary check, not a unit
+error. The unit's hardening (`ProtectSystem=strict`, `ProtectHome=read-only`,
+`NoNewPrivileges=yes`) only assumes read access to the binary and the config, because
+slotgate writes no files.
+
+## Point OpenCode at slotgate
+
+Configure the provider in `~/.config/opencode/opencode.json`. Only the provider
+settings change; slotgate speaks the same OpenAI-compatible HTTP as the provider.
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "electronhub": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Electron Hub via slotgate",
+      "options": {
+        "baseURL": "http://127.0.0.1:8790/v1",
+        // A file reference, never the key inline: slotgate forwards the
+        // Authorization header verbatim, so the key stays yours and in one place.
+        "apiKey": "{file:~/.config/opencode/.ehub-key}",
+        // Required: headers arrive only after a queued request is admitted, and
+        // the OpenCode default of 5 minutes aborts such a request. chunkTimeout
+        // covers a long SSE stream that stays quiet between chunks.
+        "headerTimeout": 900000,
+        "chunkTimeout": 900000
+      }
+    }
+  }
+}
+```
+
+`headerTimeout` is the trap: OpenCode waits five minutes for response headers by
+default (`opencode.ai/docs/providers#timeouts`) and then retries, so a request that
+legitimately queued in slotgate behind a saturated budget looks hung and is aborted,
+which defeats the queue. 900000 ms (15 minutes) matches the default
+`hold_warn_ms`; also raise `chunkTimeout`, which aborts a stream that stays quiet
+between chunks.
+
+Do not route a non-DevPass provider through slotgate. A local server such as
+`llamacpp` (`127.0.0.1:9931`) has its own concurrency model and no provider slot
+budget, so pointing it at `127.0.0.1:8790/v1` would have slotgate spend and hold slots
+for requests that never touch the provider, throttling requests for no reason. Leave
+those providers on their own `baseURL`.
+
+`x-slotgate-kind` (RESEARCH.md section 5.6) is not read by slotgate: kinds are not
+prioritised, and every request queues on the same budget. That is expected today.
+
+### Serialised subagents are intended
+
+OpenCode holds a slot only for the duration of one model HTTP response; tool calls,
+including spawning subagents, run after that response completes. A queued request
+therefore cannot deadlock against a pending child request. The worst case is a
+serialised chain: when slots are scarce, a parent that spawns two subagents runs them
+one after the other (RESEARCH.md section 6). That is expected behaviour of a shared
+budget, not a bug, and slotgate deliberately does not pre-allocate slots to subagents.
+
+Still to come: internal retries on 429/5xx (RESEARCH.md section 5.5) and the hold
+watchdog. Until then a provider 429 reaches OpenCode, and `retry`/`hold_warn_ms` are
+accepted but inert; see the notes in
+[slotgate.example.yaml](slotgate.example.yaml).
+
 ## Tests
 
 ```sh

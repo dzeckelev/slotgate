@@ -1,6 +1,29 @@
+# slotgate configuration. Every key below is optional: a missing file is not an
+# error and the documented defaults from RESEARCH.md section 7 are used instead,
+# so this file is also the list of those defaults.
+#
+# slotgate holds no secrets. The provider key stays in OpenCode and is forwarded
+# verbatim, so nothing here needs to be protected from a reader.
+#
+# `slotgate --print-config` prints the effective merged configuration as JSON.
+# `--config PATH` selects this file; otherwise $SLOTGATE_CONFIG is used.
+
+# Address to listen on. Keep it on loopback: slotgate is a single-user local
+# queue, and anything reachable from another host would expose the provider key
+# path to that host (RESEARCH.md sections 4 and 10).
 listen: 127.0.0.1:8790
+
+# Provider base URL. Paths under /v1 are forwarded here unchanged.
 upstream: https://api.electronhub.ai/v1
-capacity: 5                 # slots; lower to 4 if provider ledger drifts upward
+
+# Provider concurrency budget in slots, not requests. A request for
+# `glm-5.3:dev` holds two of them. Lower this to 4 if the provider's ledger
+# drifts upward and 429s keep arriving (RESEARCH.md section 2.3).
+capacity: 5
+
+# Slots one request holds, per model. The provider only documents a heavy/light
+# split, so these are configuration, never hardcoded. Fractional values are
+# allowed; slotgate scales capacity and every weight by 2 at load time.
 weights:
   glm-5.3:dev: 2
   deepseek-v4.1-flash:dev: 1
@@ -8,9 +31,38 @@ weights:
   qwen3.8-27b:dev: 1
   mimo-v2.6-flash:dev: 0.5
   glm-5.3-flash:dev: 0.5
+
+# Weight of a model missing from `weights`. Must not exceed `capacity`, or that
+# model could never be admitted.
 default_weight: 1
-starts: { per_minute: 20, burst: 8 }
-retry: { attempts: 3, base_delay_ms: 800, max_delay_ms: 15000 }
-admission: { starvation_ms: 30000 }
+
+# Request-start token bucket, separate from the slot budget. Must not hold a
+# slot while waiting for a start token (RESEARCH.md section 5.4).
+starts:
+  per_minute: 20
+  burst: 8
+
+# Internal retry of provider 429/5xx responses. Accepted and validated, but
+# nothing retries yet: retries are a later issue, and until then `attempts` is
+# only reported in the request log as 1.
+retry:
+  attempts: 3
+  base_delay_ms: 800
+  max_delay_ms: 15000
+
+# Out-of-order admission. Once the head of the queue has waited longer than
+# starvation_ms it wins as soon as its full weight is free. `0` also means the
+# default; a negative value is rejected.
+admission:
+  starvation_ms: 30000
+
+# Request-hold watchdog threshold in milliseconds: the slot of a request held
+# longer than this is logged at WARN. Accepted and validated, but the watchdog
+# is a later issue, so nothing warns yet.
 hold_warn_ms: 900000
-log: { format: text, level: info }
+
+# `format` is text or json; `level` is debug, info, warn or error. Logs go to
+# stderr, which systemd routes to the journal.
+log:
+  format: text
+  level: info

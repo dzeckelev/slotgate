@@ -1,0 +1,45 @@
+[Unit]
+Description=slotgate local weighted-concurrency gate
+Documentation=https://github.com/dzeckelev/slotgate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Runs as the invoking user: slotgate is a single-user local queue, never a
+# shared service (RESEARCH.md section 10).
+#
+# The config path comes from SLOTGATE_CONFIG; `slotgate --config PATH` overrides
+# it. A missing file is not an error, so the unit starts on the documented
+# defaults. The address must stay on loopback: the listener is a config value,
+# not a unit setting.
+Environment=SLOTGATE_CONFIG=%h/.config/slotgate/config.yaml
+ExecStart=%h/.local/bin/slotgate
+Restart=on-failure
+RestartSec=2s
+# SIGTERM starts the graceful shutdown, which waits up to 15 s for in-flight
+# SSE streams before returning.
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+# journald collects the structured request logs; no log file is written.
+StandardOutput=journal
+StandardError=journal
+
+# The unit and the config hold no secrets: slotgate forwards the client's
+# Authorization header verbatim and never reads, stores or logs it.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=default.target
