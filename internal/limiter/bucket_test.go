@@ -341,6 +341,33 @@ func TestRefreshFromHeadersHostileValues(t *testing.T) {
 	})
 }
 
+// TestRefreshNoOpLimitKeepsLargerBurst covers a hostile header that cannot tighten
+// the rate: with per_minute below burst, a limit above the configured rate must be
+// a no-op for both rate and burst.
+func TestRefreshNoOpLimitKeepsLargerBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, err := New(10, 20) // burst above per_minute is allowed by config.Validate
+		if err != nil {
+			t.Fatalf("New(10, 20): %v", err)
+		}
+
+		b.RefreshFromHeaders(headers(map[string]string{headerLimit: "500", headerRemaining: "500", headerReset: "30"}))
+		if tokens := drain(t, b, 1000); tokens != 20 {
+			t.Fatalf("tokens after a no-op limit header = %d, want the configured burst 20", tokens)
+		}
+		if wait, ok := b.take(); ok || wait != 6*time.Second {
+			t.Fatalf("wait after a no-op limit header = %v (ok %t), want 6s at 10/min", wait, ok)
+		}
+
+		// A limit below the configured burst still tightens it.
+		b = newTestBucket(t)
+		b.RefreshFromHeaders(headers(map[string]string{headerLimit: "4"}))
+		if tokens := drain(t, b, 1000); tokens != 4 {
+			t.Fatalf("tokens after limit 4 = %d, want 4", tokens)
+		}
+	})
+}
+
 func drain(t *testing.T, b *Bucket, limit int) int {
 	t.Helper()
 	tokens := 0

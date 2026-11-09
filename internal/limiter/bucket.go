@@ -137,7 +137,7 @@ func (b *Bucket) RefreshFromHeaders(h http.Header) {
 	// higher one recovers toward the ceiling but can never exceed it.
 	if limit, ok := parsePositiveInt(h.Get(headerLimit)); ok {
 		b.perMinute = min(limit, b.ceilingPerMinute)
-		b.burst = min(b.perMinute, b.ceilingBurst)
+		b.burst = min(limit, b.ceilingBurst)
 		if b.tokens > float64(b.burst) {
 			b.tokens = float64(b.burst)
 		}
