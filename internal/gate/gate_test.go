@@ -64,10 +64,10 @@ func (f *fakeAdmitter) admittedPriorities() []limiter.Priority {
 // Reacquire is the slot-only re-admission a retry makes after a backoff. It
 // records the weight like Acquire does, so a test can see the slot given back
 // and taken again.
-func (f *fakeAdmitter) Reacquire(ctx context.Context, weight int64) (func(), error) {
+func (f *fakeAdmitter) Reacquire(ctx context.Context, weight int64, priority limiter.Priority) (func(), error) {
 	f.mu.Lock()
 	f.weights = append(f.weights, weight)
-	f.priorities = append(f.priorities, limiter.PriorityPrimary)
+	f.priorities = append(f.priorities, priority)
 	f.mu.Unlock()
 	if f.err != nil {
 		return nil, f.err

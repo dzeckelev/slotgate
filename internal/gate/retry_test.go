@@ -700,10 +700,12 @@ func TestRetryDisabledStreamsBodyOnce(t *testing.T) {
 // is a no-op, and a re-acquire after a release takes the slot once more.
 func TestSlotLeaseGivesBackAndTakesAgain(t *testing.T) {
 	var released, acquired int
-	lease := newSlotLease(2,
+	var reacquiredPriority limiter.Priority
+	lease := newSlotLease(2, limiter.PriorityBackground,
 		func() { released++ },
-		func(ctx context.Context, weight int64) (func(), error) {
+		func(ctx context.Context, weight int64, priority limiter.Priority) (func(), error) {
 			acquired++
+			reacquiredPriority = priority
 			return func() { released++ }, nil
 		})
 
@@ -718,8 +720,48 @@ func TestSlotLeaseGivesBackAndTakesAgain(t *testing.T) {
 	if acquired != 1 {
 		t.Errorf("re-acquires = %d, want 1", acquired)
 	}
+	if reacquiredPriority != limiter.PriorityBackground {
+		t.Errorf("re-acquire priority = %v, want %v", reacquiredPriority, limiter.PriorityBackground)
+	}
 	lease.releaseSlot()
 	if released != 2 {
 		t.Errorf("releases after releaseSlot = %d, want 2", released)
+	}
+}
+
+// TestPanicInRetriedProxyReportsAttempts keeps the ledger line honest when the
+// proxy panics: the attempt that panicked still ran, so attempts is 1, not the
+// zero value the counter had before the attempt started.
+func TestPanicInRetriedProxyReportsAttempts(t *testing.T) {
+	var logs syncBuffer
+	h := New(Options{
+		Proxy: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			panic("proxy bug")
+		}),
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		Retry:  Retry{Attempts: 3, BaseDelay: time.Second},
+	})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+
+	if got, want := rec.Code, http.StatusBadGateway; got != want {
+		t.Fatalf("status after a proxy panic = %d, want %d", got, want)
+	}
+	var line map[string]any
+	for _, raw := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+			t.Fatalf("log line %q: %v", raw, err)
+		}
+		if entry["msg"] == "request" {
+			line = entry
+		}
+	}
+	if line == nil {
+		t.Fatalf("no request line in %q", logs.String())
+	}
+	if got, want := line["attempts"], float64(1); got != want {
+		t.Errorf("attempts after a proxy panic = %v, want %v", got, want)
 	}
 }

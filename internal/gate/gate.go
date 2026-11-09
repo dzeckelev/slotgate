@@ -40,9 +40,10 @@ type admitter interface {
 	Acquire(ctx context.Context, weight int64, priority limiter.Priority) (release func(), waited time.Duration, err error)
 	// Reacquire takes only the weighted slot, for a retry after a backoff. The
 	// request already consumed its start token on the first attempt, so a
-	// retry must not wait for another one (RESEARCH.md sections 5.4 and 5.5),
-	// and it re-admits at the primary priority the request started with.
-	Reacquire(ctx context.Context, weight int64) (release func(), err error)
+	// retry must not wait for another one (RESEARCH.md sections 5.4 and 5.5).
+	// It re-admits at priority, the one the request started with, so a retry
+	// never overtakes waiters of its own kind.
+	Reacquire(ctx context.Context, weight int64, priority limiter.Priority) (release func(), err error)
 }
 
 // Request is what admission resolved from a request: the model named in its
@@ -178,7 +179,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// lease owns the slot across retries; the deferred release below is only a
 	// safety net for a return that skipped the retry loop.
-	lease := newSlotLease(req.Weight, release, nil)
+	lease := newSlotLease(req.Weight, req.Priority, release, nil)
 	if h.admitter != nil {
 		lease.reacquire = h.admitter.Reacquire
 	}
@@ -203,50 +204,57 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	rec := &recorder{ResponseWriter: w}
 	upstreamStart := time.Now()
+	// attempts is counted by forward as each upstream attempt starts, so the
+	// ledger line stays honest on the panic path too: serveProxy recovers a
+	// proxy panic and answers 502, and the attempts already made are still
+	// reported.
 	var attempts int
-	h.serveProxy(r, rec, func() { attempts = h.forward(r, rec, lease) })
+	h.serveProxy(r, rec, func() { h.forward(r, rec, lease, &attempts) })
 	h.logRequest(r, req, rec, waited, time.Since(upstreamStart), attempts)
 }
 
 // forward sends the request upstream, retrying provider failures that happened
 // before any response byte reached the client (RESEARCH.md section 5.5). It
-// returns the number of upstream attempts.
+// counts every attempt it starts in *attempts as it goes, not on return, so a
+// panic inside the proxy still leaves the true count for the request log.
 //
 // Every attempt that ends in a retryable failure gives the weighted slot back
 // before the backoff and takes it again afterwards, so a request waiting to
 // retry does not hold capacity another request could use.
-func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease) int {
-	attempts := h.retry.attempts()
-	if attempts < 2 {
+func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease, attempts *int) {
+	maxAttempts := h.retry.attempts()
+	if maxAttempts < 2 {
 		// No retry: stream the response straight through, exactly as the
 		// pass-through proxy does.
+		*attempts++
 		h.proxy.ServeHTTP(rec, r)
-		return 1
+		return
 	}
 
 	replay, err := newBodyReplay(r)
 	if err != nil {
 		h.logger.Info("request body unreadable", "method", r.Method, "path", r.URL.Path, "error", err)
 		http.Error(rec, "read request body", http.StatusBadRequest)
-		return 0
+		return
 	}
 
 	for attempt := 1; ; attempt++ {
 		replay.rewind(r)
 		aw := newAttemptWriter(rec)
+		*attempts++
 		h.proxy.ServeHTTP(aw, r)
 		if !aw.retryable() {
-			return attempt
+			return
 		}
 
 		failure := aw.code
 		lease.releaseSlot()
 		h.calibrate(failure, aw.body.Bytes())
-		if attempt >= attempts {
+		if attempt >= maxAttempts {
 			// Retries exhausted: the client answers with a single response
 			// that names the attempt count, in the provider's JSON error shape.
 			h.writeFailure(rec, aw, attempt, "slotgate_retries_exhausted")
-			return attempt
+			return
 		}
 
 		delay := h.retry.delay(attempt)
@@ -258,15 +266,15 @@ func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease) int 
 			// answer still names how far the request got.
 			h.logger.Info("retry abandoned", "method", r.Method, "path", r.URL.Path, "error", err)
 			h.writeFailure(rec, aw, attempt, "slotgate_retry_abandoned")
-			return attempt
+			return
 		}
 		if err := lease.acquireSlot(r.Context()); err != nil {
 			h.logger.Info("retry not admitted", "method", r.Method, "path", r.URL.Path, "error", err)
 			h.writeFailure(rec, aw, attempt, "slotgate_retry_abandoned")
-			return attempt
+			return
 		}
 		h.logger.Info("retrying upstream failure", "method", r.Method, "path", r.URL.Path,
-			"status", failure, slog.Int("attempt", attempt), slog.Int("attempts", attempts))
+			"status", failure, slog.Int("attempt", attempt), slog.Int("attempts", maxAttempts))
 	}
 }
 

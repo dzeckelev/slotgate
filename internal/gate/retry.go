@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"slotgate/internal/limiter"
 )
 
 // Retry configures internal retries of provider failures (RESEARCH.md section
@@ -419,12 +421,13 @@ func (c *calibration) observe(report providerReport, reportOK bool) {
 // (RESEARCH.md section 5.5).
 type slotLease struct {
 	weight    int64
+	priority  limiter.Priority
 	release   func()
-	reacquire func(ctx context.Context, weight int64) (func(), error)
+	reacquire func(ctx context.Context, weight int64, priority limiter.Priority) (func(), error)
 }
 
-func newSlotLease(weight int64, release func(), reacquire func(context.Context, int64) (func(), error)) *slotLease {
-	return &slotLease{weight: weight, release: release, reacquire: reacquire}
+func newSlotLease(weight int64, priority limiter.Priority, release func(), reacquire func(context.Context, int64, limiter.Priority) (func(), error)) *slotLease {
+	return &slotLease{weight: weight, priority: priority, release: release, reacquire: reacquire}
 }
 
 // releaseSlot hands the weighted slot back. It is a no-op after the slot was
@@ -437,13 +440,15 @@ func (l *slotLease) releaseSlot() {
 	l.release = nil
 }
 
-// acquireSlot takes the weighted slot again after a backoff. A retry does not
+// acquireSlot takes the weighted slot again after a backoff, at the same
+// priority the request was admitted with, so a background request that retries
+// does not jump ahead of background waiters that never got in. A retry does not
 // take a second request-start token: the request already started.
 func (l *slotLease) acquireSlot(ctx context.Context) error {
 	if l.release != nil || l.weight <= 0 || l.reacquire == nil {
 		return nil
 	}
-	release, err := l.reacquire(ctx, l.weight)
+	release, err := l.reacquire(ctx, l.weight, l.priority)
 	if err != nil {
 		return err
 	}

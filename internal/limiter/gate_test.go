@@ -38,7 +38,7 @@ func TestGateReacquireTakesOnlyTheSlot(t *testing.T) {
 			t.Fatalf("InUse after release = %d, want 0", got)
 		}
 
-		again, err := g.Reacquire(context.Background(), 2)
+		again, err := g.Reacquire(context.Background(), 2, PriorityPrimary)
 		if err != nil {
 			t.Fatalf("Reacquire(2): %v", err)
 		}
@@ -73,7 +73,7 @@ func TestGateReacquireHonoursCancellation(t *testing.T) {
 		}
 		g := NewGate(bucket, pool)
 
-		hold, err := g.Reacquire(context.Background(), 2)
+		hold, err := g.Reacquire(context.Background(), 2, PriorityPrimary)
 		if err != nil {
 			t.Fatalf("Reacquire whole capacity: %v", err)
 		}
@@ -81,7 +81,7 @@ func TestGateReacquireHonoursCancellation(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		errc := make(chan error, 1)
-		go func() { _, err := g.Reacquire(ctx, 2); errc <- err }()
+		go func() { _, err := g.Reacquire(ctx, 2, PriorityPrimary); errc <- err }()
 
 		synctest.Wait()
 		cancel()

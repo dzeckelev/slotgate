@@ -61,9 +61,13 @@ func (g *Gate) Acquire(ctx context.Context, weight int64, priority Priority) (re
 // internal retries shrink the effective request-start rate. The returned release
 // hands the slots back and must be called exactly once.
 //
+// priority is the priority the request was admitted with, so a retry queues the
+// same way the first attempt did: a background request that retries keeps
+// behind background waiters instead of being promoted to primary.
+//
 // Cancelling ctx aborts the wait with no capacity held.
-func (g *Gate) Reacquire(ctx context.Context, weight int64) (func(), error) {
-	if err := g.slots.Acquire(ctx, weight); err != nil {
+func (g *Gate) Reacquire(ctx context.Context, weight int64, priority Priority) (func(), error) {
+	if err := g.slots.AcquireWith(ctx, weight, priority); err != nil {
 		return nil, fmt.Errorf("reacquire %d slot: %w", weight, err)
 	}
 	return func() { g.slots.Release(weight) }, nil
