@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"time"
 )
 
 // An admitter applies slotgate's admission limits and owns the release of
@@ -23,10 +24,13 @@ import (
 type admitter interface {
 	// Acquire blocks until the request is admitted or ctx is cancelled.
 	//
+	// waited is how long the request queued for capacity, which is logged as
+	// waited_ms (RESEARCH.md section 5.3).
+	//
 	// The capacity outlives this call, so the returned release is the new
 	// owner of any derived context: the caller must call it exactly once, after
 	// the response body has been consumed or closed.
-	Acquire(ctx context.Context, weight int64) (release func(), err error)
+	Acquire(ctx context.Context, weight int64) (release func(), waited time.Duration, err error)
 }
 
 // Options configures a Handler.
@@ -112,11 +116,16 @@ func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (release func(),
 	if h.admitter == nil || weight <= 0 {
 		return func() {}, true
 	}
-	release, err := h.admitter.Acquire(r.Context(), weight)
+	release, waited, err := h.admitter.Acquire(r.Context(), weight)
 	if err != nil {
 		h.abort(w, r, err)
 		return nil, false
 	}
+	// waited_ms is part of the per-request observability contract (RESEARCH.md
+	// sections 5.3 and 8). Only the admission fields are logged here: the
+	// model, status and byte count are recorded when the request completes.
+	h.logger.Info("request admitted", "method", r.Method, "path", r.URL.Path,
+		"weight", weight, slog.Int64("waited_ms", waited.Milliseconds()))
 	return release, true
 }
 
@@ -146,10 +155,14 @@ func bypass(path string) bool {
 }
 
 // Slots reports the weighted budget: the scaled capacity, the weight currently
-// in use and the number of callers waiting for it. It is served at /slots
-// (RESEARCH.md section 8).
+// in use, the number of callers waiting for it and how long the oldest of them
+// has waited. It is served at /slots (RESEARCH.md section 8).
 type Slots struct {
 	Capacity int64 `json:"capacity"`
 	InUse    int64 `json:"in_use"`
 	Queued   int64 `json:"queued"`
+	// OldestQueuedMS is the wait of the queue's head in milliseconds, zero when
+	// nobody is queued: the closest single number to the per-request waited_ms
+	// that an aggregate report can carry (RESEARCH.md section 5.3).
+	OldestQueuedMS int64 `json:"oldest_queued_ms"`
 }

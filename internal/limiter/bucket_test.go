@@ -437,7 +437,7 @@ func TestGateWaitsForTokenWithoutHoldingCapacity(t *testing.T) {
 
 		acquired := make(chan func(), 1)
 		go func() {
-			release, err := gate.Acquire(ctx, 10) // the whole capacity
+			release, _, err := gate.Acquire(ctx, 10) // the whole capacity
 			if err != nil {
 				t.Errorf("Acquire: %v", err)
 				acquired <- nil
@@ -487,7 +487,7 @@ func TestGateCancelledWaitHoldsNoCapacity(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		errc := make(chan error, 1)
 		go func() {
-			_, err := gate.Acquire(ctx, 4)
+			_, _, err := gate.Acquire(ctx, 4)
 			errc <- err
 		}()
 
@@ -506,7 +506,7 @@ func TestGateSlotAcquireErrorIsWrapped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newTestBucket(t)
 		gate := NewGate(b, &fakeSlots{capacity: 1}) // a 4-weight request cannot fit
-		release, err := gate.Acquire(context.Background(), 4)
+		release, _, err := gate.Acquire(context.Background(), 4)
 		if err == nil {
 			release()
 			t.Fatal("Acquire with weight above capacity = nil error, want error")
