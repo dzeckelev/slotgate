@@ -227,6 +227,52 @@ func TestLimiterGateAdmits(t *testing.T) {
 	}
 }
 
+// TestWeigherFeedsRealPool proves the #7 model lookup reaches the #3 pool: the
+// request for a heavy model must hold that model's scaled weight while the
+// proxy streams, and give it back afterwards.
+func TestWeigherFeedsRealPool(t *testing.T) {
+	table := resolvedTable(t)
+	pool, err := limiter.NewPool(table.Capacity())
+	if err != nil {
+		t.Fatalf("limiter.NewPool(%d) = %v, want no error", table.Capacity(), err)
+	}
+	bucket, err := limiter.New(20, 8)
+	if err != nil {
+		t.Fatalf("limiter.New(20, 8) = %v, want no error", err)
+	}
+
+	entered := make(chan struct{})
+	finish := make(chan struct{})
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-finish
+		w.WriteHeader(http.StatusOK)
+	})
+	weigher := NewWeigher(table.Weight, nil)
+	h := New(Options{
+		Proxy:    proxy,
+		Admitter: limiter.NewGate(bucket, pool),
+		Weight:   weigher.Weight,
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		body := `{"model":"glm-5.3:dev","messages":[]}`
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	}()
+
+	<-entered
+	if got, want := pool.InUse(), table.Weight("glm-5.3:dev"); got != want {
+		t.Errorf("pool.InUse() while streaming = %d, want the model weight %d", got, want)
+	}
+	close(finish)
+	<-done
+	if got := pool.InUse(); got != 0 {
+		t.Errorf("pool.InUse() after the response = %d, want 0", got)
+	}
+}
+
 // recordingSlots is the weighted semaphore slice limiter.Gate consumes.
 type recordingSlots struct {
 	mu       sync.Mutex

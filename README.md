@@ -9,8 +9,8 @@ Contributors: read [AGENTS.md](AGENTS.md) and the repository conventions in
 Status: **scaffold only.** The listener, config loader, graceful shutdown, the
 pass-through streaming proxy, the request-start token bucket (`internal/limiter`) and
 the process-wide weighted slot budget (`limiter.Pool`) with its `/slots` report exist,
-including out-of-order admission and the starvation guard; retries and model-weight
-lookup do not yet.
+including out-of-order admission, the starvation guard and model-weight extraction from
+the request body; retries do not yet.
 
 ## Build and run
 
@@ -22,9 +22,10 @@ curl -s http://127.0.0.1:8790/healthz   # ok
 
 The proxy forwards `/v1/*` to the configured upstream unchanged: method, path, query
 string, headers (minus hop-by-hop ones) and body, with SSE responses flushed as they
-arrive instead of buffered. `/healthz` answers `ok` locally, and `GET /slots` reports
-the weighted budget (`capacity`, `in_use`, `queued`, `oldest_queued_ms`) without
-consuming a slot.
+arrive instead of buffered. Admission holds the model's weight from the resolved
+table until the response stream ends. `/healthz` answers `ok` locally, and `GET /slots`
+reports the weighted budget (`capacity`, `in_use`, `queued`, `oldest_queued_ms`)
+without consuming a slot.
 
 ## Configuration
 
@@ -69,6 +70,31 @@ Admission is event-driven: waiters block on a channel and only an acquire or a r
 re-runs admission, so there is no polling loop and no deadline timer. Each admitted
 request logs `waited_ms`, the time it queued for capacity, and `/slots` reports the head
 of the queue's wait as `oldest_queued_ms`.
+
+### Model extraction
+
+The weight is looked up by the top-level `model` field of the request's JSON body,
+and a model missing from the table uses `default_weight`. The body is scanned as a
+stream: the search stops as soon as it reaches the model field, so a chat history of
+any size does not stop a late `model` from being found, and the bytes read are replayed
+ahead of the untouched remainder, so the body forwarded upstream is byte-identical to
+the one received. A 32 MiB peek bound remains as a backstop; a body that overruns it
+before naming a model is forwarded with weight 0, and that downgrade is logged at
+`WARN` with a running count (first occurrence and every thousandth). A body with no
+`model` field, and a non-JSON or empty body, are forwarded with weight 0 too: slotgate
+never rejects a body it does not understand, and per-request detail is `DEBUG`.
+
+The peek has a memory cost, paid only while a request is queued: up to the 32 MiB
+bound of the prefix is held in memory for replay, and each doubling step transiently
+allocates the next step's buffer before the previous one can be released. Bodies whose
+model sits near the front, as clients normally send it, read only one small step.
+
+Because the weight comes from the body, a request is peeked before it is queued, and
+the ordering is deliberate: an `Expect: 100-continue` offer is accepted first, so the
+client uploads once, the peek that follows is bounded, and the unread remainder stays
+in the socket under kernel backpressure while the request waits for a slot. A request
+that is not admitted closes its connection rather than draining a body nobody will
+forward. GETs, including `/v1/models`, bypass the limiter.
 
 Env overrides (applied after the file):
 
