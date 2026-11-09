@@ -1,0 +1,46 @@
+package limiter
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+)
+
+// Gate enforces slotgate's two limits in the order RESEARCH.md section 5.4
+// requires: a request-start token first, then the weighted slot. A request that
+// is waiting for a start token therefore holds no concurrency capacity.
+type Gate struct {
+	bucket *Bucket
+	slots  weightedSlots
+}
+
+// weightedSlots is the slice of the weighted semaphore the gate needs. The
+// consumer declares it, so the semaphore package exports no interface.
+type weightedSlots interface {
+	Acquire(ctx context.Context, weight int64) error
+	Release(weight int64)
+}
+
+// NewGate returns a gate that waits for b before acquiring weight from slots.
+func NewGate(b *Bucket, slots weightedSlots) *Gate {
+	return &Gate{bucket: b, slots: slots}
+}
+
+// Acquire takes a start token and then weight slots. The returned release hands
+// the slots back and must be called exactly once, typically with defer, after
+// the response body has been consumed or closed. Cancelling ctx aborts either
+// wait with no capacity held.
+func (g *Gate) Acquire(ctx context.Context, weight int64) (release func(), err error) {
+	if err := g.bucket.Wait(ctx); err != nil {
+		return nil, fmt.Errorf("wait for start token: %w", err)
+	}
+	if err := g.slots.Acquire(ctx, weight); err != nil {
+		return nil, fmt.Errorf("acquire %d slot: %w", weight, err)
+	}
+	return func() { g.slots.Release(weight) }, nil
+}
+
+// Refresh consumes the provider's rate-limit headers from an upstream response.
+func (g *Gate) Refresh(header http.Header) {
+	g.bucket.RefreshFromHeaders(header)
+}
