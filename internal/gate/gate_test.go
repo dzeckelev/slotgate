@@ -1,8 +1,9 @@
 package gate
 
 import (
-	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -10,13 +11,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"slotgate/internal/limiter"
 )
 
 // fakeAdmitter records admitted weights. A nil err admits the request; hold
-// blocks admission until it is closed, and waited is reported as the queue wait.
+// blocks admission until it is closed, and waited is reported as the queue
+// wait.
 type fakeAdmitter struct {
 	mu       sync.Mutex
 	weights  []int64
@@ -26,7 +29,7 @@ type fakeAdmitter struct {
 	released atomic.Int64
 }
 
-func (f *fakeAdmitter) Acquire(ctx context.Context, weight int64) (func(), time.Duration, error) {
+func (f *fakeAdmitter) Acquire(ctx context.Context, weight int64) (release func(), waited time.Duration, err error) {
 	f.mu.Lock()
 	f.weights = append(f.weights, weight)
 	f.mu.Unlock()
@@ -57,6 +60,11 @@ func okProxy(calls *atomic.Int64) http.Handler {
 	})
 }
 
+// modelWeight is a fixed Resolve, the shape Weigher.Resolve has.
+func modelWeight(model string, weight int64) func(*http.Request) Request {
+	return func(*http.Request) Request { return Request{Model: model, Weight: weight} }
+}
+
 func TestModelsBypassesAdmission(t *testing.T) {
 	admitter := &fakeAdmitter{hold: make(chan struct{})}
 	defer close(admitter.hold)
@@ -65,7 +73,7 @@ func TestModelsBypassesAdmission(t *testing.T) {
 	h := New(Options{
 		Proxy:    okProxy(&proxied),
 		Admitter: admitter,
-		Weight:   func(*http.Request) int64 { return 4 },
+		Resolve:  modelWeight("glm-5.3:dev", 4),
 	})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
@@ -86,7 +94,7 @@ func TestAdmissionUsesRequestWeight(t *testing.T) {
 	h := New(Options{
 		Proxy:    okProxy(new(atomic.Int64)),
 		Admitter: admitter,
-		Weight:   func(*http.Request) int64 { return 4 },
+		Resolve:  modelWeight("glm-5.3:dev", 4),
 	})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
@@ -111,7 +119,7 @@ func TestCapacityHeldUntilProxyReturns(t *testing.T) {
 	h := New(Options{
 		Proxy:    proxy,
 		Admitter: admitter,
-		Weight:   func(*http.Request) int64 { return 2 },
+		Resolve:  modelWeight("", 2),
 	})
 
 	done := make(chan struct{})
@@ -136,7 +144,7 @@ func TestZeroWeightSkipsAdmission(t *testing.T) {
 	h := New(Options{
 		Proxy:    okProxy(new(atomic.Int64)),
 		Admitter: admitter,
-		Weight:   func(*http.Request) int64 { return 0 },
+		Resolve:  modelWeight("", 0),
 	})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/embeddings", nil))
@@ -155,7 +163,7 @@ func TestAdmissionFailureAnswersAndSkipsProxy(t *testing.T) {
 	h := New(Options{
 		Proxy:    okProxy(&proxied),
 		Admitter: admitter,
-		Weight:   func(*http.Request) int64 { return 2 },
+		Resolve:  modelWeight("", 2),
 	})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
@@ -211,7 +219,7 @@ func TestLimiterGateAdmits(t *testing.T) {
 	h := New(Options{
 		Proxy:    okProxy(new(atomic.Int64)),
 		Admitter: limiter.NewGate(bucket, slots),
-		Weight:   func(*http.Request) int64 { return 2 },
+		Resolve:  modelWeight("", 2),
 	})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
@@ -252,7 +260,7 @@ func TestWeigherFeedsRealPool(t *testing.T) {
 	h := New(Options{
 		Proxy:    proxy,
 		Admitter: limiter.NewGate(bucket, pool),
-		Weight:   weigher.Weight,
+		Resolve:  weigher.Resolve,
 	})
 
 	done := make(chan struct{})
@@ -299,19 +307,47 @@ func (r *recordingSlots) acquired() []int64 {
 	return append([]int64(nil), r.got...)
 }
 
+// fakeBudget is a Budget with fixed values, so the /slots shape is asserted
+// without a real pool.
+type fakeBudget struct {
+	capacity int64
+	inUse    int64
+	waiting  int64
+	oldest   time.Duration
+}
+
+func (f fakeBudget) Capacity() int64           { return f.capacity }
+func (f fakeBudget) InUse() int64              { return f.inUse }
+func (f fakeBudget) Waiting() int64            { return f.waiting }
+func (f fakeBudget) OldestWait() time.Duration { return f.oldest }
+
+// fakeCalibration is a Calibration with fixed provider signals.
+type fakeCalibration struct {
+	slotsInUse int64
+	absorbed   int64
+}
+
+func (f fakeCalibration) ProviderSlotsInUse() int64 { return f.slotsInUse }
+func (f fakeCalibration) Absorbed429() int64        { return f.absorbed }
+
 // TestSlotsReportIsNotAdmitted covers the /slots surface: it answers with the
-// pool's budget and is never admitted, so it works while the budget is full.
+// full report and is never admitted, so it works while the budget is full.
 func TestSlotsReportIsNotAdmitted(t *testing.T) {
 	admitter := &fakeAdmitter{hold: make(chan struct{})}
 	defer close(admitter.hold)
 	var proxied atomic.Int64
 
 	h := New(Options{
-		Proxy:    okProxy(&proxied),
-		Admitter: admitter,
-		Slots:    func() Slots { return Slots{Capacity: 10, InUse: 6, Queued: 2} },
-		Weight:   func(*http.Request) int64 { return 4 },
+		Proxy:       okProxy(&proxied),
+		Admitter:    admitter,
+		Budget:      fakeBudget{capacity: 10, inUse: 10, waiting: 2, oldest: 1500 * time.Millisecond},
+		Calibration: fakeCalibration{slotsInUse: 5, absorbed: 3},
+		Resolve:     modelWeight("glm-5.3:dev", 4),
 	})
+	h.hold("glm-5.3:dev")
+	h.hold("glm-5.3:dev")
+	h.hold("mimo-v2.6-flash:dev")
+
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/slots", nil))
 
@@ -321,8 +357,21 @@ func TestSlotsReportIsNotAdmitted(t *testing.T) {
 	if got, want := rec.Header().Get("Content-Type"), "application/json"; got != want {
 		t.Errorf("GET /slots Content-Type = %q, want %q", got, want)
 	}
-	if got, want := rec.Body.String(), `{"capacity":10,"in_use":6,"queued":2,"oldest_queued_ms":0}`+"\n"; got != want {
-		t.Errorf("GET /slots body = %q, want %q", got, want)
+	var got Slots
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("GET /slots body %q is not JSON: %v", rec.Body.String(), err)
+	}
+	want := Slots{
+		Capacity:           10,
+		InUse:              10,
+		Queued:             2,
+		OldestWaitMS:       1500,
+		Models:             map[string]int64{"glm-5.3:dev": 2, "mimo-v2.6-flash:dev": 1},
+		ProviderSlotsInUse: 5,
+		Absorbed429:        3,
+	}
+	if !sameSlots(got, want) {
+		t.Errorf("GET /slots = %+v, want %+v", got, want)
 	}
 	if got := admitter.admitted(); len(got) != 0 {
 		t.Errorf("GET /slots admitted weights = %v, want none", got)
@@ -332,16 +381,49 @@ func TestSlotsReportIsNotAdmitted(t *testing.T) {
 	}
 }
 
-// TestSlotsRouteAbsentWithoutSlots keeps the handler usable without a pool: the
-// route is not served, so /slots falls through like any other path.
-func TestSlotsRouteAbsentWithoutSlots(t *testing.T) {
+// TestSlotsPayloadShape pins the JSON key names: they are the contract scripts
+// and a human reading ledger drift rely on.
+func TestSlotsPayloadShape(t *testing.T) {
+	var proxied atomic.Int64
+	h := New(Options{
+		Proxy:   okProxy(&proxied),
+		Budget:  fakeBudget{capacity: 10},
+		Resolve: modelWeight("", 0),
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/slots", nil))
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("GET /slots body %q is not a JSON object: %v", rec.Body.String(), err)
+	}
+	for _, key := range []string{"capacity", "in_use", "queued", "oldest_wait_ms", "models", "provider_slots_in_use", "absorbed_429s"} {
+		if _, ok := raw[key]; !ok {
+			t.Errorf("GET /slots keys = %v, want %q present", keysOf(raw), key)
+		}
+	}
+	// Without a calibration seam the provider signals report zero, not null.
+	if got, want := string(raw["absorbed_429s"]), "0"; got != want {
+		t.Errorf("GET /slots absorbed_429s = %s, want %s with no calibration", got, want)
+	}
+	if got, want := string(raw["oldest_wait_ms"]), "0"; got != want {
+		t.Errorf("GET /slots oldest_wait_ms = %s, want %s with nobody queued", got, want)
+	}
+	if got, want := string(raw["models"]), "{}"; got != want {
+		t.Errorf("GET /slots models = %s, want %s with nothing in flight", got, want)
+	}
+}
+
+// TestSlotsRouteAbsentWithoutBudget keeps the handler usable without a pool:
+// the route is not served, so /slots falls through like any other path.
+func TestSlotsRouteAbsentWithoutBudget(t *testing.T) {
 	var proxied atomic.Int64
 	h := New(Options{Proxy: okProxy(&proxied)})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/slots", nil))
 
 	if got, want := proxied.Load(), int64(1); got != want {
-		t.Errorf("GET /slots proxy calls without Slots = %d, want %d", got, want)
+		t.Errorf("GET /slots proxy calls without Budget = %d, want %d", got, want)
 	}
 	if got := rec.Header().Get("Content-Type"); got == "application/json" {
 		t.Errorf("GET /slots Content-Type = %q, want not a JSON report", got)
@@ -359,8 +441,8 @@ func TestSlotsNonGetNeverReachesProxy(t *testing.T) {
 		h := New(Options{
 			Proxy:    okProxy(&proxied),
 			Admitter: admitter,
-			Slots:    func() Slots { return Slots{Capacity: 10} },
-			Weight:   func(*http.Request) int64 { return 4 },
+			Budget:   fakeBudget{capacity: 10},
+			Resolve:  modelWeight("", 4),
 		})
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(method, "/slots", nil))
@@ -380,47 +462,263 @@ func TestSlotsNonGetNeverReachesProxy(t *testing.T) {
 	}
 }
 
-// TestAdmissionLogsWaitedMS covers the waited_ms field of the per-request log
-// line: the admitter reports the queue wait and the handler records it in
-// milliseconds (RESEARCH.md sections 5.3 and 8).
-func TestAdmissionLogsWaitedMS(t *testing.T) {
-	var logged bytes.Buffer
-	admitter := &fakeAdmitter{waited: 1500 * time.Millisecond}
-	var proxied atomic.Int64
+// syncBuffer is a concurrency-safe writer for a slog handler read after the
+// request has completed.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestRequestLogFields asserts the per-request line of RESEARCH.md section 8:
+// model, weight, waited_ms, status, upstream_ms, attempts and bytes.
+func TestRequestLogFields(t *testing.T) {
+	var logs syncBuffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, "hello") // 5 bytes
+	})
 	h := New(Options{
-		Proxy:    okProxy(&proxied),
-		Logger:   slog.New(slog.NewJSONHandler(&logged, nil)),
-		Admitter: admitter,
-		Weight:   func(*http.Request) int64 { return 4 },
+		Proxy:    proxy,
+		Logger:   logger,
+		Admitter: &fakeAdmitter{waited: 1500 * time.Millisecond},
+		Resolve:  modelWeight("glm-5.3:dev", 4),
 	})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	line := lastLine(t, logs.String())
+	var got map[string]any
+	if err := json.Unmarshal([]byte(line), &got); err != nil {
+		t.Fatalf("request log %q is not JSON: %v", line, err)
 	}
-	line := logged.String()
-	for _, want := range []string{`"waited_ms":1500`, `"weight":4`, `"path":"/v1/chat/completions"`} {
-		if !strings.Contains(line, want) {
-			t.Errorf("log line %q does not contain %q", line, want)
+	wants := map[string]any{
+		"msg":       "request",
+		"method":    http.MethodPost,
+		"path":      "/v1/chat/completions",
+		"model":     "glm-5.3:dev",
+		"weight":    float64(4),
+		"waited_ms": float64(1500),
+		"status":    float64(http.StatusCreated),
+		"attempts":  float64(1),
+		"bytes":     float64(5),
+	}
+	for key, want := range wants {
+		if got[key] != want {
+			t.Errorf("request log %s = %v, want %v", key, got[key], want)
 		}
+	}
+	if _, ok := got["upstream_ms"].(float64); !ok {
+		t.Errorf("request log upstream_ms = %v, want a number", got["upstream_ms"])
 	}
 }
 
-// TestSlotsReportsOldestQueuedMS keeps the aggregate queue wait in the /slots
-// report: it is the closest number to waited_ms an aggregate can carry.
-func TestSlotsReportsOldestQueuedMS(t *testing.T) {
-	var proxied atomic.Int64
-	h := New(Options{
-		Proxy:  okProxy(&proxied),
-		Slots:  func() Slots { return Slots{Capacity: 10, InUse: 6, Queued: 1, OldestQueuedMS: 250} },
-		Weight: func(*http.Request) int64 { return 0 },
-	})
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/slots", nil))
+// TestRequestLogRedactsAuthorization is the issue's log-redaction criterion:
+// neither the per-request line nor the admission line may carry the client's
+// Authorization header value or any request body bytes.
+func TestRequestLogRedactsAuthorization(t *testing.T) {
+	const secret = "Bearer ek-dev-0123456789abcdef-secret"
+	const body = `{"model":"glm-5.3:dev","messages":[{"role":"user","content":"private prompt"}]}`
 
-	want := `{"capacity":10,"in_use":6,"queued":1,"oldest_queued_ms":250}` + "\n"
-	if got := rec.Body.String(); got != want {
-		t.Errorf("GET /slots body = %q, want %q", got, want)
+	tests := []struct {
+		name     string
+		admitter admitter
+	}{
+		{name: "admitted", admitter: &fakeAdmitter{}},
+		{name: "admission failed", admitter: &fakeAdmitter{err: context.Canceled}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs syncBuffer
+			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			h := New(Options{
+				Proxy:    okProxy(new(atomic.Int64)),
+				Logger:   logger,
+				Admitter: tc.admitter,
+				Resolve:  modelWeight("glm-5.3:dev", 4),
+			})
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			req.Header.Set("Authorization", secret)
+			req.Header.Set("X-Api-Key", secret)
+			h.ServeHTTP(httptest.NewRecorder(), req)
+
+			out := logs.String()
+			if out == "" {
+				t.Fatal("log output is empty, want at least one line")
+			}
+			if strings.Contains(out, secret) || strings.Contains(out, strings.TrimPrefix(secret, "Bearer ")) {
+				t.Errorf("log output contains the Authorization value: %q", out)
+			}
+			if strings.Contains(out, "private prompt") || strings.Contains(out, body) {
+				t.Errorf("log output contains request body content: %q", out)
+			}
+			if strings.Contains(strings.ToLower(out), "authorization") {
+				t.Errorf("log output names the Authorization header: %q", out)
+			}
+		})
+	}
+}
+
+// TestSlotsReachableWhileSaturated is the issue's saturation criterion: with
+// every slot held and a request queued behind it, /slots still answers, showing
+// in_use == capacity and the queued request's wait. It runs in a synctest
+// bubble so the wait is exact rather than a race against the real clock.
+// /healthz is covered in TestRunServesAndShutsDown, where the mux serves it.
+func TestSlotsReachableWhileSaturated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool, err := limiter.NewPool(4)
+		if err != nil {
+			t.Fatalf("limiter.NewPool(4): %v", err)
+		}
+		if err := pool.Acquire(context.Background(), 4); err != nil {
+			t.Fatalf("Acquire whole capacity: %v", err)
+		}
+
+		queued := make(chan error, 1)
+		go func() { queued <- pool.Acquire(context.Background(), 2) }()
+		// Nothing else can run now, so the waiter has entered the queue and
+		// its wait is being timed.
+		synctest.Wait()
+		if got := pool.Waiting(); got != 1 {
+			t.Fatalf("Waiting with the budget saturated = %d, want 1", got)
+		}
+
+		// The fake clock advances; no real time passes and the waiter's
+		// recorded start stays put.
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+
+		var proxied atomic.Int64
+		h := New(Options{
+			Proxy:   okProxy(&proxied),
+			Budget:  pool,
+			Resolve: modelWeight("glm-5.3:dev", 4),
+		})
+
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/slots", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /slots with the budget saturated status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		var got Slots
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("GET /slots body %q is not JSON: %v", rec.Body.String(), err)
+		}
+		if got.InUse != pool.Capacity() {
+			t.Errorf("GET /slots in_use = %d, want capacity %d", got.InUse, pool.Capacity())
+		}
+		if got.Queued != 1 {
+			t.Errorf("GET /slots queued = %d, want 1", got.Queued)
+		}
+		if got, want := got.OldestWaitMS, int64(2000); got != want {
+			t.Errorf("GET /slots oldest_wait_ms after 2s queued = %d, want %d", got, want)
+		}
+		if got := proxied.Load(); got != 0 {
+			t.Errorf("GET /slots proxy calls = %d, want 0", got)
+		}
+
+		pool.Release(4)
+		if err := <-queued; err != nil {
+			t.Fatalf("queued Acquire after release: %v", err)
+		}
+		if got := pool.InUse(); got != 2 {
+			t.Errorf("InUse after the queued request was admitted = %d, want 2", got)
+		}
+		if got := pool.OldestWait(); got != 0 {
+			t.Errorf("OldestWait after the queue drained = %v, want 0", got)
+		}
+		pool.Release(2)
+	})
+}
+
+func keysOf(m map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+func lastLine(t *testing.T, out string) string {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	return lines[len(lines)-1]
+}
+
+// sameSlots compares two reports, treating a nil model map as empty.
+func sameSlots(got, want Slots) bool {
+	if got.Capacity != want.Capacity || got.InUse != want.InUse || got.Queued != want.Queued ||
+		got.OldestWaitMS != want.OldestWaitMS || got.ProviderSlotsInUse != want.ProviderSlotsInUse ||
+		got.Absorbed429 != want.Absorbed429 {
+		return false
+	}
+	if len(got.Models) != len(want.Models) {
+		return false
+	}
+	for model, n := range want.Models {
+		if got.Models[model] != n {
+			return false
+		}
+	}
+	return true
+}
+
+// TestProxyStreamsThroughRecorder proves the recording wrapper stays
+// transparent: a flushed chunk reaches the client before the request completes,
+// and every chunk is still counted for the log's bytes field.
+func TestProxyStreamsThroughRecorder(t *testing.T) {
+	var logs syncBuffer
+	chunks := []string{"data: one\n\n", "data: two\n\n"}
+	flushed := make(chan struct{})
+	finish := make(chan struct{})
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, chunk := range chunks {
+			io.WriteString(w, chunk)
+			http.NewResponseController(w).Flush()
+		}
+		close(flushed)
+		<-finish
+	})
+	h := New(Options{
+		Proxy:   proxy,
+		Logger:  slog.New(slog.NewJSONHandler(&logs, nil)),
+		Resolve: modelWeight("glm-5.3:dev", 4),
+	})
+
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+	}()
+
+	<-flushed
+	if !rec.Flushed {
+		t.Error("response after the first chunk = not flushed, want flushed")
+	}
+	if got, want := rec.Body.String(), strings.Join(chunks, ""); got != want {
+		t.Errorf("streamed body before completion = %q, want %q", got, want)
+	}
+
+	close(finish)
+	<-done
+	var got map[string]any
+	if err := json.Unmarshal([]byte(lastLine(t, logs.String())), &got); err != nil {
+		t.Fatalf("request log is not JSON: %v", err)
+	}
+	if want := float64(len(strings.Join(chunks, ""))); got["bytes"] != want {
+		t.Errorf("request log bytes = %v, want %v", got["bytes"], want)
 	}
 }

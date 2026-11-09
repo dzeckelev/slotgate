@@ -147,6 +147,9 @@ func newLogger(cfg config.Log, w io.Writer) *slog.Logger {
 // defers the release until the response body has been streamed or closed
 // (section 5.1). The request weight comes from the model in the body against
 // the resolved table (#7).
+//
+// Neither /healthz nor /slots is admitted, so both answer while the budget is
+// saturated (RESEARCH.md section 8).
 func newHandler(upstream *url.URL, table config.Table, logger *slog.Logger, pool *limiter.Pool, starts config.Starts) http.Handler {
 	proxied := proxy.New(proxy.Config{Upstream: upstream, Logger: logger})
 	weigher := gate.NewWeigher(table.Weight, logger)
@@ -165,16 +168,10 @@ func newHandler(upstream *url.URL, table config.Table, logger *slog.Logger, pool
 		Proxy:    proxied,
 		Logger:   logger,
 		Admitter: admitter,
-		Slots: func() gate.Slots {
-			return gate.Slots{
-				Capacity:       pool.Capacity(),
-				InUse:          pool.InUse(),
-				Queued:         pool.Waiting(),
-				OldestQueuedMS: pool.OldestWait().Milliseconds(),
-			}
-		},
+		Budget:   pool,
+		Resolve:  weigher.Resolve,
 	}))
 	// Never log headers: the Authorization value is a secret slotgate must not see.
-	mux.Handle("/v1/", gate.New(gate.Options{Proxy: proxied, Logger: logger, Admitter: admitter, Weight: weigher.Weight}))
+	mux.Handle("/v1/", gate.New(gate.Options{Proxy: proxied, Logger: logger, Admitter: admitter, Resolve: weigher.Resolve}))
 	return mux
 }

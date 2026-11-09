@@ -68,33 +68,34 @@ func NewWeigher(lookup func(model string) int64, logger *slog.Logger) *Weigher {
 	return &Weigher{Lookup: lookup, Logger: logger}
 }
 
-// Weight implements the Options.Weight contract. GETs and HEADs have weight 0
-// and their bodies are not touched, so /v1/models and other reads always bypass
+// Resolve implements the Options.Resolve contract: it reports the model named
+// in the body and its scaled weight. GETs and HEADs resolve to weight 0 and
+// their bodies are not touched, so /v1/models and other reads always bypass
 // admission.
-func (w *Weigher) Weight(r *http.Request) int64 {
+func (w *Weigher) Resolve(r *http.Request) Request {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		return 0
+		return Request{}
 	}
 	if r.Body == nil || r.Body == http.NoBody {
-		return 0
+		return Request{}
 	}
 	model, err := w.peekModel(r)
 	if errors.Is(err, ErrCapped) {
 		w.capWarning(r)
-		return 0
+		return Request{}
 	}
 	if err != nil {
 		w.log(r, slog.LevelDebug, "body unreadable, not queueing", err)
-		return 0
+		return Request{}
 	}
 	if model == "" {
 		// RESEARCH.md section 4: an unknown body shape is a safety valve,
 		// weight 0 and no queueing, never a rejection.
 		w.log(r, slog.LevelDebug, "no model in body, not queueing", nil)
-		return 0
+		return Request{}
 	}
-	return w.Lookup(model)
+	return Request{Model: model, Weight: w.Lookup(model)}
 }
 
 // limit is the effective peek bound, always positive so a bad setting cannot

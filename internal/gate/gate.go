@@ -1,5 +1,5 @@
 // Package gate serves slotgate's /v1 surface: admission through the limiter,
-// then the pass-through proxy.
+// then the pass-through proxy, plus the local /slots report.
 //
 // Admission is a single seam. internal/limiter.Gate is the implementation that
 // chains the limits in RESEARCH.md section 5.4 order (a request-start token
@@ -8,7 +8,9 @@
 // interface declared here, as the consumer, so the proxy can be served before
 // the limiter is wired in and tests can substitute a double.
 //
-// The /v1/models endpoint bypasses admission entirely.
+// /slots and /healthz are local state and are answered without admission, so
+// they stay reachable while the slot budget is saturated (RESEARCH.md section
+// 8). The /v1/models endpoint bypasses admission entirely.
 package gate
 
 import (
@@ -17,6 +19,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -34,31 +37,74 @@ type admitter interface {
 	Acquire(ctx context.Context, weight int64) (release func(), waited time.Duration, err error)
 }
 
+// Request is what admission resolved from a request: the model named in its
+// body, if any, and the scaled slot weight it consumes.
+type Request struct {
+	// Model is the client model name, or "" when the request names none.
+	Model string
+	// Weight is the scaled slot weight; 0 means the request must not queue.
+	Weight int64
+}
+
+// A Budget reports the weighted slot budget that /slots exposes. It is
+// implemented by limiter.Pool and must be safe for concurrent use.
+type Budget interface {
+	// Capacity is the scaled slot capacity.
+	Capacity() int64
+	// InUse is the weighted capacity currently held.
+	InUse() int64
+	// Waiting is the number of requests queued for capacity.
+	Waiting() int64
+	// OldestWait is how long the earliest still-queued request has waited.
+	OldestWait() time.Duration
+}
+
+// A Calibration reports what the provider's 429 bodies revealed, for /slots
+// (RESEARCH.md section 8). The internal retry layer (#8) supplies the
+// implementation; a nil Calibration reports the "not seen yet" state, zero.
+type Calibration interface {
+	// ProviderSlotsInUse is the last slots_in_use a 429 body reported.
+	ProviderSlotsInUse() int64
+	// Absorbed429 is the number of provider 429s retried internally instead of
+	// being returned to the client.
+	Absorbed429() int64
+}
+
 // Options configures a Handler.
 type Options struct {
 	// Proxy is the pass-through proxy; it is required.
 	Proxy http.Handler
-	// Logger records admission failures. A nil Logger discards them.
+	// Logger records admission failures and one line per proxied request. A
+	// nil Logger discards them.
 	Logger *slog.Logger
 	// Admitter, when non-nil, must admit the request before it is forwarded.
 	Admitter admitter
-	// Slots reports the weighted budget for /slots. A nil Slots serves no
+	// Budget, when non-nil, is served at /slots. A nil Budget serves no
 	// /slots route; when set, the report is never admitted.
-	Slots func() Slots
-	// Weight resolves the scaled slot weight of a request. It must return 0
-	// for requests that must not queue, such as GETs and bodies without a
-	// model. A nil Weight treats every request as weight 0, i.e. unlimited.
-	Weight func(r *http.Request) int64
+	Budget Budget
+	// Calibration, when non-nil, adds the provider's 429 signals to /slots.
+	Calibration Calibration
+	// Resolve reports the model and scaled slot weight of a request. It must
+	// return weight 0 for requests that must not queue, such as GETs and
+	// bodies without a model. A nil Resolve treats every request as weight 0,
+	// i.e. unlimited. The model it reports is only used for the request log.
+	Resolve func(r *http.Request) Request
 }
 
 // Handler is slotgate's HTTP entry point: it admits a request, then streams it
 // through the proxy.
 type Handler struct {
-	proxy    http.Handler
-	logger   *slog.Logger
-	admitter admitter
-	slots    func() Slots
-	weight   func(r *http.Request) int64
+	proxy       http.Handler
+	logger      *slog.Logger
+	admitter    admitter
+	budget      Budget
+	calibration Calibration
+	resolve     func(r *http.Request) Request
+
+	// models counts admitted requests per model. The mutex is only taken on
+	// the admission and release paths, never while streaming.
+	mu     sync.Mutex
+	models map[string]int64
 }
 
 // New returns a Handler that serves /v1/* through opt.Proxy.
@@ -67,16 +113,18 @@ func New(opt Options) *Handler {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	weight := opt.Weight
-	if weight == nil {
-		weight = func(*http.Request) int64 { return 0 }
+	resolve := opt.Resolve
+	if resolve == nil {
+		resolve = func(*http.Request) Request { return Request{} }
 	}
 	return &Handler{
-		proxy:    opt.Proxy,
-		logger:   logger,
-		admitter: opt.Admitter,
-		slots:    opt.Slots,
-		weight:   weight,
+		proxy:       opt.Proxy,
+		logger:      logger,
+		admitter:    opt.Admitter,
+		budget:      opt.Budget,
+		calibration: opt.Calibration,
+		resolve:     resolve,
+		models:      make(map[string]int64),
 	}
 }
 
@@ -84,7 +132,7 @@ func New(opt Options) *Handler {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// /slots is local state: every method is answered here so a non-GET can
 	// never fall through to the proxy and reach the provider.
-	if r.URL.Path == "/slots" && h.slots != nil {
+	if r.URL.Path == "/slots" && h.budget != nil {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -94,50 +142,56 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if bypass(r.URL.Path) {
+		// /v1/models carries no model and holds no slot, so it is forwarded
+		// without a per-request line: the log contract is about model requests.
 		h.proxy.ServeHTTP(w, r)
 		return
 	}
 
-	release, ok := h.admit(w, r)
+	release, req, waited, ok := h.admit(w, r)
 	if !ok {
 		return
 	}
-	// Release after the proxy returns, which is once the response body has
-	// been streamed or closed: a slot must cover the whole SSE stream, not
-	// only the response headers (RESEARCH.md section 5.1).
-	defer release()
+	if req.Weight > 0 {
+		h.hold(req.Model)
+		// Release after the proxy returns, which is once the response body has
+		// been streamed or closed: a slot must cover the whole SSE stream, not
+		// only the response headers (RESEARCH.md section 5.1).
+		defer h.finish(req.Model, release)
+	} else {
+		defer release()
+	}
 
-	h.proxy.ServeHTTP(w, r)
+	rec := &recorder{ResponseWriter: w}
+	upstreamStart := time.Now()
+	h.proxy.ServeHTTP(rec, r)
+	h.logRequest(r, req, rec, waited, time.Since(upstreamStart))
 }
 
-// admit returns the release for the caller to defer. It reports false when it
-// has already answered the client.
-func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (release func(), ok bool) {
+// admit resolves the request, admits it and returns the release for the caller
+// to defer, the resolved request, and the queue wait the admitter measured. It
+// reports false when it has already answered the client.
+func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (release func(), req Request, waited time.Duration, ok bool) {
 	// A nil admitter queues nothing, so the body is not read at all: only a
 	// real admission needs a weight.
 	if h.admitter == nil {
-		return func() {}, true
+		return func() {}, Request{}, 0, true
 	}
 	// The weight lives in the body, so the model must be read before the
 	// request can be queued. Ordering is deliberate here rather than incidental:
 	// accept the upload first, then peek, then acquire, then forward.
 	h.acceptUpload(w, r)
 
-	weight := h.weight(r)
-	if weight <= 0 {
-		return func() {}, true
+	req = h.resolve(r)
+	if req.Weight <= 0 {
+		return func() {}, req, 0, true
 	}
-	release, waited, err := h.admitter.Acquire(r.Context(), weight)
+	release, waited, err := h.admitter.Acquire(r.Context(), req.Weight)
 	if err != nil {
 		h.abort(w, r, err)
-		return nil, false
+		return nil, req, 0, false
 	}
-	// waited_ms is part of the per-request observability contract (RESEARCH.md
-	// sections 5.3 and 8). Only the admission fields are logged here: the
-	// model, status and byte count are recorded when the request completes.
-	h.logger.Info("request admitted", "method", r.Method, "path", r.URL.Path,
-		"weight", weight, slog.Int64("waited_ms", waited.Milliseconds()))
-	return release, true
+	return release, req, waited, true
 }
 
 // acceptUpload answers an Expect: 100-continue offer before the body is peeked.
@@ -179,6 +233,46 @@ func (h *Handler) abort(w http.ResponseWriter, r *http.Request, err error) {
 	w.WriteHeader(http.StatusRequestTimeout)
 }
 
+// hold counts one admitted request for model.
+func (h *Handler) hold(model string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.models[model]++
+}
+
+// finish stops counting model as in flight and hands the capacity back. It runs
+// once per admitted request, after the response body has been streamed.
+func (h *Handler) finish(model string, release func()) {
+	h.mu.Lock()
+	if h.models[model] <= 1 {
+		delete(h.models, model)
+	} else {
+		h.models[model]--
+	}
+	h.mu.Unlock()
+	release()
+}
+
+// logRequest emits the one structured line per proxied request that RESEARCH.md
+// section 8 makes the ledger-drift contract, with the method and path that put
+// it in context. It carries no header value and no body content: Authorization
+// is a secret slotgate must not read. attempts is 1
+// because this request reached the upstream once; the internal retry layer (#8)
+// refines it when it exists.
+func (h *Handler) logRequest(r *http.Request, req Request, rec *recorder, waited, upstream time.Duration) {
+	h.logger.Info("request",
+		slog.String("method", r.Method),
+		slog.String("path", r.URL.Path),
+		slog.String("model", req.Model),
+		slog.Int64("weight", req.Weight),
+		slog.Int64("waited_ms", waited.Milliseconds()),
+		slog.Int("status", rec.status()),
+		slog.Int64("upstream_ms", upstream.Milliseconds()),
+		slog.Int("attempts", 1),
+		slog.Int64("bytes", rec.written),
+	)
+}
+
 // report answers /slots with the current weighted budget. It is never admitted,
 // so it answers while the budget is saturated (RESEARCH.md section 8).
 func (h *Handler) report(w http.ResponseWriter) {
@@ -188,21 +282,53 @@ func (h *Handler) report(w http.ResponseWriter) {
 	_ = json.NewEncoder(w).Encode(h.slots())
 }
 
+// slots snapshots the report. The map is copied so the encoder never reads the
+// handler's field outside the mutex.
+func (h *Handler) slots() Slots {
+	s := Slots{
+		Capacity:     h.budget.Capacity(),
+		InUse:        h.budget.InUse(),
+		Queued:       h.budget.Waiting(),
+		OldestWaitMS: h.budget.OldestWait().Milliseconds(),
+		Models:       make(map[string]int64),
+	}
+	h.mu.Lock()
+	for model, n := range h.models {
+		s.Models[model] = n
+	}
+	h.mu.Unlock()
+	if h.calibration != nil {
+		s.ProviderSlotsInUse = h.calibration.ProviderSlotsInUse()
+		s.Absorbed429 = h.calibration.Absorbed429()
+	}
+	return s
+}
+
 // bypass reports whether path is served without admission. /v1/models must
 // answer while the slot budget is saturated (RESEARCH.md section 4).
 func bypass(path string) bool {
 	return path == "/v1/models"
 }
 
-// Slots reports the weighted budget: the scaled capacity, the weight currently
-// in use, the number of callers waiting for it and how long the oldest of them
-// has waited. It is served at /slots (RESEARCH.md section 8).
+// Slots is the report served at /slots (RESEARCH.md section 8): the local
+// budget, the per-model in-flight requests, and the provider's own calibration
+// signals. It is what makes ledger drift debuggable.
 type Slots struct {
+	// Capacity is the scaled slot capacity, for example 10 for a 5-slot plan.
 	Capacity int64 `json:"capacity"`
-	InUse    int64 `json:"in_use"`
-	Queued   int64 `json:"queued"`
-	// OldestQueuedMS is the wait of the queue's head in milliseconds, zero when
-	// nobody is queued: the closest single number to the per-request waited_ms
-	// that an aggregate report can carry (RESEARCH.md section 5.3).
-	OldestQueuedMS int64 `json:"oldest_queued_ms"`
+	// InUse is the weighted capacity currently held.
+	InUse int64 `json:"in_use"`
+	// Queued is the number of requests waiting for capacity.
+	Queued int64 `json:"queued"`
+	// OldestWaitMS is how long the queue's head has waited, zero when nobody
+	// is queued: the closest single number to the per-request waited_ms that an
+	// aggregate report can carry (RESEARCH.md section 5.3).
+	OldestWaitMS int64 `json:"oldest_wait_ms"`
+	// Models counts the admitted requests in flight per model.
+	Models map[string]int64 `json:"models"`
+	// ProviderSlotsInUse is the last slots_in_use the provider reported in a
+	// 429 body, 0 until one is seen.
+	ProviderSlotsInUse int64 `json:"provider_slots_in_use"`
+	// Absorbed429 is the number of provider 429s retried internally.
+	Absorbed429 int64 `json:"absorbed_429s"`
 }

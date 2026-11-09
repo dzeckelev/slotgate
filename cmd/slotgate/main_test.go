@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -12,6 +17,8 @@ import (
 	"time"
 
 	"slotgate/internal/config"
+	"slotgate/internal/gate"
+	"slotgate/internal/limiter"
 )
 
 // freeAddr returns a loopback address with a currently free port.
@@ -105,5 +112,89 @@ func TestRunRejectsInvalidConfig(t *testing.T) {
 	t.Setenv(config.EnvCapacity, "-1")
 	if err := run(nil, io.Discard); err == nil {
 		t.Fatal("want error for invalid capacity")
+	}
+}
+
+// TestHealthzAndSlotsAnswerWhileSaturated is the issue's first acceptance
+// criterion: neither local endpoint is admitted, so a saturated slot budget
+// cannot block them.
+func TestHealthzAndSlotsAnswerWhileSaturated(t *testing.T) {
+	upstream, err := url.Parse("http://127.0.0.1:1/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := limiter.NewPool(4)
+	if err != nil {
+		t.Fatalf("limiter.NewPool(4): %v", err)
+	}
+	if err := pool.Acquire(context.Background(), 4); err != nil {
+		t.Fatalf("Acquire whole capacity: %v", err)
+	}
+	defer pool.Release(4)
+
+	table, err := config.Defaults().Table()
+	if err != nil {
+		t.Fatalf("config.Defaults().Table(): %v", err)
+	}
+	srv := httptest.NewServer(newHandler(upstream, table, slog.New(slog.DiscardHandler), pool, config.Starts{PerMinute: 20, Burst: 8}))
+	defer srv.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	resp, err := client.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz with the budget saturated: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != "ok" {
+		t.Errorf("GET /healthz with the budget saturated = %d %q, want 200 \"ok\"", resp.StatusCode, body)
+	}
+
+	resp, err = client.Get(srv.URL + "/slots")
+	if err != nil {
+		t.Fatalf("GET /slots with the budget saturated: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /slots with the budget saturated = %d, want 200", resp.StatusCode)
+	}
+	var slots gate.Slots
+	if err := json.Unmarshal(body, &slots); err != nil {
+		t.Fatalf("GET /slots body %q is not JSON: %v", body, err)
+	}
+	if slots.InUse != pool.Capacity() {
+		t.Errorf("GET /slots in_use = %d, want capacity %d", slots.InUse, pool.Capacity())
+	}
+	if slots.Queued != 0 {
+		t.Errorf("GET /slots queued = %d, want 0 with nobody waiting", slots.Queued)
+	}
+}
+
+// TestNewLoggerHonoursFormatAndLevel covers the config-driven log format and
+// level (RESEARCH.md section 7): json emits one structured object per line and
+// the level gates what is written.
+func TestNewLoggerHonoursFormatAndLevel(t *testing.T) {
+	var jsonLogs bytes.Buffer
+	logger := newLogger(config.Log{Format: "json", Level: "warn"}, &jsonLogs)
+	logger.Info("dropped")
+	logger.Warn("kept", slog.String("model", "glm-5.3:dev"))
+
+	lines := strings.Split(strings.TrimSpace(jsonLogs.String()), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("json log lines = %v, want exactly the warn line", lines)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &got); err != nil {
+		t.Fatalf("json log line %q is not JSON: %v", lines[0], err)
+	}
+	if got["msg"] != "kept" || got["model"] != "glm-5.3:dev" {
+		t.Errorf("json log line = %v, want msg %q with model %q", got, "kept", "glm-5.3:dev")
+	}
+
+	var textLogs bytes.Buffer
+	newLogger(config.Log{Format: "text", Level: "info"}, &textLogs).Info("kept", slog.Int("status", 200))
+	if out := textLogs.String(); !strings.Contains(out, "msg=kept") || !strings.Contains(out, "status=200") {
+		t.Errorf("text log line = %q, want msg=kept with status=200", out)
 	}
 }

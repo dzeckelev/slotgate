@@ -196,7 +196,7 @@ func TestWeight(t *testing.T) {
 			w := NewWeigher(table.Weight, nil)
 			w.MaxPeek = tc.maxPeek
 			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
-			if got := w.Weight(req); got != tc.want {
+			if got := w.Resolve(req).Weight; got != tc.want {
 				t.Errorf("Weight(%s %s) = %d, want %d", tc.method, tc.path, got, tc.want)
 			}
 			forwarded, err := io.ReadAll(req.Body)
@@ -221,7 +221,7 @@ func TestWeightWarnsOncePerThousandOnPeekBound(t *testing.T) {
 	body := `{"input":"` + strings.Repeat("x", 512) + `","model":"glm-5.3:dev"}`
 	for range 3 {
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
-		if got := w.Weight(req); got != 0 {
+		if got := w.Resolve(req).Weight; got != 0 {
 			t.Fatalf("Weight(over bound) = %d, want 0", got)
 		}
 	}
@@ -243,7 +243,7 @@ func TestAbortClosesConnection(t *testing.T) {
 	h := New(Options{
 		Proxy:    okProxy(new(atomic.Int64)),
 		Admitter: &fakeAdmitter{err: context.Canceled},
-		Weight:   func(*http.Request) int64 { return 4 },
+		Resolve:  func(*http.Request) Request { return Request{Weight: 4} },
 	})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.3:dev"}`)))
@@ -281,7 +281,7 @@ func TestWeightTricklingBodyIsNotRescannedPerRead(t *testing.T) {
 	var got int64
 	allocs := testing.AllocsPerRun(3, func() {
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", &trickleReader{data: []byte(body)})
-		got = w.Weight(req)
+		got = w.Resolve(req).Weight
 	})
 	if got != 4 {
 		t.Fatalf("Weight(trickled body with a late model) = %d, want 4", got)
@@ -305,7 +305,7 @@ func TestScanCountIsLogarithmic(t *testing.T) {
 		scans := &w.scans
 		scans.Store(0)
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", &trickleReader{data: []byte(body)})
-		if got := w.Weight(req); got != 4 {
+		if got := w.Resolve(req).Weight; got != 4 {
 			t.Fatalf("Weight(%d-byte trickled body) = %d, want 4", len(body), got)
 		}
 		// One scan per doubled step from 8 KiB: about log2(size/8KiB)+2.
@@ -333,7 +333,7 @@ func TestContinueHandshakeOnWire(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	weigher := NewWeigher(resolvedTable(t).Weight, nil)
-	h := New(Options{Proxy: proxy, Admitter: &fakeAdmitter{}, Weight: weigher.Weight})
+	h := New(Options{Proxy: proxy, Admitter: &fakeAdmitter{}, Resolve: weigher.Resolve})
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
@@ -407,12 +407,12 @@ func TestNilAdmitterDoesNotReadBody(t *testing.T) {
 	read := false
 	h := New(Options{
 		Proxy: okProxy(new(atomic.Int64)),
-		Weight: func(r *http.Request) int64 {
+		Resolve: func(r *http.Request) Request {
 			read = true
 			if _, err := io.ReadAll(r.Body); err != nil {
 				t.Errorf("read body: %v", err)
 			}
-			return 4
+			return Request{Weight: 4}
 		},
 	})
 	rec := httptest.NewRecorder()
@@ -434,7 +434,7 @@ func TestWeightLogsMissingModelAtDebug(t *testing.T) {
 	w := NewWeigher(resolvedTable(t).Weight, logger)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"messages":[]}`))
-	if got := w.Weight(req); got != 0 {
+	if got := w.Resolve(req).Weight; got != 0 {
 		t.Fatalf("Weight(no model) = %d, want 0", got)
 	}
 	if !strings.Contains(logged.String(), "no model in body") {
@@ -524,7 +524,7 @@ func TestForwardedBodyIsIdentical(t *testing.T) {
 			w := NewWeigher(table.Weight, nil)
 			w.MaxPeek = tc.maxPeek
 			admitter := &fakeAdmitter{}
-			h := New(Options{Proxy: proxied, Admitter: admitter, Weight: w.Weight})
+			h := New(Options{Proxy: proxied, Admitter: admitter, Resolve: w.Resolve})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
 			h.ServeHTTP(rec, req)
