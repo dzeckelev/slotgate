@@ -225,8 +225,8 @@ func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (release func(),
 //
 // The 1xx is informational and does not commit the response (net/http sends it
 // immediately and leaves the status unset), so the final status written later on
-// the same writer is still delivered: TestContinuePayloadIsForwarded reads the
-// 100 and then the 200 of one exchange.
+// the same writer is still delivered: TestContinueHandshakeOnWire reads the 100
+// and then the 200 of one exchange.
 func (h *Handler) acceptUpload(w http.ResponseWriter, r *http.Request) {
 	if !expectsContinue(r) {
 		return
