@@ -3,6 +3,7 @@ package upstreamtest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -20,22 +21,35 @@ var providerWeights = map[string]float64{
 	"mimo-v2.6-flash:dev":     0.5,
 }
 
-// post sends one chat completion for model and returns the status, headers and
-// body. It reads and closes the body before returning, so the slot is released.
-func post(t *testing.T, client *http.Client, url, model string) (int, http.Header, string) {
-	t.Helper()
+// postErr sends one chat completion for model and returns the status, headers
+// and body. It reads and closes the body before returning, so the slot is
+// released. Unlike post it reports failures instead of failing the test, which
+// is what makes it safe from a goroutine: t.Fatal calls runtime.Goexit on the
+// calling goroutine only, so a failure there would strand the caller.
+func postErr(client *http.Client, url, model string) (int, http.Header, string, error) {
 	resp, err := client.Post(url+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"`+model+`"}`))
 	if err != nil {
-		t.Fatalf("POST model %q: %v", model, err)
+		return 0, nil, "", fmt.Errorf("post model %q: %w", model, err)
 	}
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		t.Fatalf("read body of %q: %v", model, err)
+		return 0, nil, "", fmt.Errorf("read body of %q: %w", model, err)
 	}
 	if err := resp.Body.Close(); err != nil {
-		t.Fatalf("close body of %q: %v", model, err)
+		return 0, nil, "", fmt.Errorf("close body of %q: %w", model, err)
 	}
-	return resp.StatusCode, resp.Header, string(data)
+	return resp.StatusCode, resp.Header, string(data), nil
+}
+
+// post is postErr for the test goroutine: it fails the test when the request
+// does not complete.
+func post(t *testing.T, client *http.Client, url, model string) (int, http.Header, string) {
+	t.Helper()
+	status, header, body, err := postErr(client, url, model)
+	if err != nil {
+		t.Fatalf("POST model %q: %v", model, err)
+	}
+	return status, header, body
 }
 
 // ssePayloads extracts the payload of every data line in a stream.
@@ -98,6 +112,13 @@ type inFlight struct {
 type result struct {
 	status int
 	body   string
+}
+
+// probeResult is postErr's outcome, for a goroutine to hand back to the test.
+type probeResult struct {
+	status int
+	body   string
+	err    error
 }
 
 // stream starts a completion for model and returns once the double reports that
@@ -169,13 +190,13 @@ func TestSlotRule(t *testing.T) {
 				}
 
 				// Run the probe concurrently: an admitted probe waits on the same
-				// hold as the requests already in flight.
-				probe := make(chan struct{})
-				var status int
-				var body string
+				// hold as the requests already in flight. The goroutine reports
+				// through a channel, because t.Fatal is only valid on the test
+				// goroutine.
+				probe := make(chan probeResult, 1)
 				go func() {
-					defer close(probe)
-					status, _, body = post(t, f.Client(), f.URL(), tc.probe)
+					status, _, body, err := postErr(f.Client(), f.URL(), tc.probe)
+					probe <- probeResult{status: status, body: body, err: err}
 				}()
 				if tc.want == http.StatusOK {
 					// Admitted: it now waits on the hold, so the ledger already
@@ -185,8 +206,12 @@ func TestSlotRule(t *testing.T) {
 				}
 				// A rejected probe answers without the hold; waiting for it
 				// proves the rejection happened before any release.
-				<-probe
+				result := <-probe
 				f.release()
+				if result.err != nil {
+					t.Fatalf("POST model %q: %v", tc.probe, result.err)
+				}
+				status, body := result.status, result.body
 				if status != tc.want {
 					t.Fatalf("status for %q behind %v = %d, want %d", tc.probe, tc.held, status, tc.want)
 				}
@@ -377,6 +402,54 @@ func TestDelayBeforeHeaders(t *testing.T) {
 		if got, want := <-responded, http.StatusOK; got != want {
 			t.Errorf("status after the delay = %d, want %d", got, want)
 		}
+	})
+}
+
+func TestChunksArriveIncrementally(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Without a flush after each write, net/http's bufio buffer holds the
+		// whole body until the handler returns, so no chunk would be readable
+		// while the handler is still sleeping between chunks.
+		const delay = time.Minute
+		started := make(chan struct{}, 1)
+		u := New(t, Options{Limit: 5, Chunks: 3, ChunkDelay: delay, Started: started})
+
+		firstLine := make(chan string, 1)
+		go func() {
+			resp, err := u.Client().Post(u.URL()+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"mimo-v2.6-flash:dev"}`))
+			if err != nil {
+				firstLine <- ""
+				return
+			}
+			defer resp.Body.Close()
+			// Read only the first data line: the rest of the body is still in
+			// flight, so this must come from the first chunk alone.
+			line, err := io.ReadAll(io.LimitReader(resp.Body, int64(len(sseChunk(0, 3)))))
+			if err != nil {
+				firstLine <- ""
+				return
+			}
+			firstLine <- string(line)
+		}()
+		<-started
+
+		// The handler is between the first and the second chunk, waiting out
+		// ChunkDelay: the first chunk is already on the wire.
+		time.Sleep(delay / 2)
+		synctest.Wait()
+		select {
+		case got := <-firstLine:
+			if want := sseChunk(0, 3); got != want {
+				t.Errorf("first chunk = %q, want %q", got, want)
+			}
+		default:
+			t.Fatal("first chunk not delivered before the second delay ended, want it flushed immediately")
+		}
+
+		// The reader closed the body mid-stream; let the handler notice on the
+		// next chunk instead of waiting out the real clock in Close.
+		time.Sleep(24 * time.Hour)
+		synctest.Wait()
 	})
 }
 

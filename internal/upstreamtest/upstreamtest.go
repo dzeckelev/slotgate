@@ -488,6 +488,12 @@ func (b *behaviour) waitHold(r *http.Request) bool {
 }
 
 // writeStream writes the SSE headers and chunks, updating ev as it goes.
+//
+// Every write is flushed. net/http wraps the response in a bufio.Writer of a
+// few kilobytes, so without a flush the entire body would sit in that buffer
+// and reach the client only when the handler returns: the double would then
+// hide the incremental delivery it exists to reproduce, and a mid-stream write
+// error would stay invisible until the end.
 func (b *behaviour) writeStream(w http.ResponseWriter, r *http.Request, ev *Event) {
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -499,6 +505,16 @@ func (b *behaviour) writeStream(w http.ResponseWriter, r *http.Request, ev *Even
 	h.Set("X-Electronhub-Service-Mode", b.mode)
 	w.WriteHeader(http.StatusOK)
 	ev.Status = http.StatusOK
+
+	// The controller is what reaches the underlying flusher through any
+	// middleware wrapper; a ResponseWriter without one reports an error instead
+	// of being ignored.
+	rc := http.NewResponseController(w)
+	if err := rc.Flush(); err != nil {
+		// The client is gone before the first chunk.
+		ev.Cancelled = true
+		return
+	}
 
 	for i := range b.chunks {
 		if i > 0 && !sleep(r.Context(), b.chunkDelay) {
@@ -512,6 +528,13 @@ func (b *behaviour) writeStream(w http.ResponseWriter, r *http.Request, ev *Even
 			return
 		}
 		ev.Chunks++
+		if err := rc.Flush(); err != nil {
+			// The chunk was accepted but cannot be delivered, which is a
+			// cancellation like any other: stop rather than sleep on a dead
+			// connection.
+			ev.Cancelled = true
+			return
+		}
 	}
 }
 
