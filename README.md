@@ -53,8 +53,11 @@ from the client's. The provider therefore sees the cancellation and frees its ow
 The slotgate slot comes back as soon as the response body has been streamed or closed,
 on every exit path: a complete stream, a client disconnect mid-SSE, an upstream error, a
 truncated upstream stream, or a panic in the proxy path (answered `502`, and logged with
-its stack at `ERROR`). Nothing holds a slot after its request ends, so `/slots` is back
-to its expected value within a second of a disconnect.
+its stack at `ERROR`). The one exception is a request whose `Expect: 100-continue` offer
+was already answered: that response has no final status yet, so the connection is
+aborted instead of appending a status net/http would drop. Nothing holds a slot after
+its request ends, so `/slots` is back to its expected value within a second of a
+disconnect.
 
 `hold_warn_ms` (default `900000`, i.e. 15 minutes) is the hold watchdog threshold. A
 request that still holds its slot after that long logs exactly one `WARN` line with

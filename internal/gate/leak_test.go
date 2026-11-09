@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -365,4 +367,114 @@ func TestAbortHandlerPanicStillReleases(t *testing.T) {
 		}
 	}()
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+}
+
+// TestPanicAfterContinueIsReRaised covers the Expect: 100-continue path: the
+// admission step answers the upload on the raw writer before the recorder
+// exists, so a panic afterwards must be re-raised rather than answered with a
+// 502 net/http would drop as superfluous. The client must never be left without
+// a final status, and the slot must still come back.
+func TestPanicAfterContinueIsReRaised(t *testing.T) {
+	pool, err := limiter.NewPool(4)
+	if err != nil {
+		t.Fatalf("limiter.NewPool(4) = %v, want no error", err)
+	}
+	h := New(Options{
+		Proxy:    http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { panic("proxy bug") }),
+		Logger:   slog.New(slog.DiscardHandler),
+		Admitter: limiter.NewGate(bucketFor(t), pool),
+		Resolve:  modelWeight("glm-5.3:dev", 4),
+		HoldWarn: -1,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.3:dev"}`))
+	req.Header.Set("Expect", "100-continue")
+	rec := httptest.NewRecorder()
+
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		h.ServeHTTP(rec, req)
+	}()
+	if got := <-done; got == nil {
+		t.Errorf("recovered panic after a 100 was already sent = nil, want the panic re-raised so net/http aborts the connection")
+	}
+	if got, want := rec.Code, http.StatusContinue; got != want {
+		t.Errorf("recorded status after the panic = %d, want the %d already sent, with no final status appended", got, want)
+	}
+	if got := pool.InUse(); got != 0 {
+		t.Errorf("InUse after a panic on the 100-continue path = %d, want 0", got)
+	}
+}
+
+// TestContinueClientSeesAbortNotAStatus is the same scenario over a real
+// connection: the client offers Expect: 100-continue, the proxy panics, and the
+// client must see the connection abort rather than a status net/http would drop
+// as superfluous. A client left waiting for a final response is the bug this
+// guards against.
+func TestContinueClientSeesAbortNotAStatus(t *testing.T) {
+	pool, err := limiter.NewPool(4)
+	if err != nil {
+		t.Fatalf("limiter.NewPool(4) = %v, want no error", err)
+	}
+	h := New(Options{
+		Proxy:    http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { panic("proxy bug") }),
+		Logger:   slog.New(slog.DiscardHandler),
+		Admitter: limiter.NewGate(bucketFor(t), pool),
+		Resolve:  modelWeight("glm-5.3:dev", 4),
+		HoldWarn: -1,
+	})
+	front := httptest.NewUnstartedServer(h)
+	// The server would print the re-raised panic's stack; the request log
+	// already carries it at ERROR, so the test output stays quiet.
+	front.Config.ErrorLog = log.New(io.Discard, "", 0)
+	front.Start()
+	defer front.Close()
+
+	req, err := http.NewRequest(http.MethodPost, front.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.3:dev"}`))
+	if err != nil {
+		t.Fatalf("build client request: %v", err)
+	}
+	// net/http sends the Expect offer and waits for the 100 before uploading.
+	req.Header.Set("Expect", "100-continue")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatalf("response after a proxy panic on the 100-continue path = %d, want a connection abort", resp.StatusCode)
+	}
+	if got := pool.InUse(); got != 0 {
+		t.Errorf("InUse after the aborted 100-continue request = %d, want 0", got)
+	}
+}
+
+// TestAcceptUploadReportsContinue pins the flag the panic path depends on.
+func TestAcceptUploadReportsContinue(t *testing.T) {
+	h := New(Options{Proxy: okProxy(new(atomic.Int64))})
+	tests := []struct {
+		name   string
+		expect string
+		want   bool
+	}{
+		{name: "offered", expect: "100-continue", want: true},
+		{name: "offered with spacing and case", expect: " 100-Continue ", want: true},
+		{name: "not offered", expect: "", want: false},
+		{name: "unrelated", expect: "something-else", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
+			if tc.expect != "" {
+				req.Header.Set("Expect", tc.expect)
+			}
+			rec := httptest.NewRecorder()
+			if got := h.acceptUpload(rec, req); got != tc.want {
+				t.Errorf("acceptUpload(Expect: %q) = %t, want %t", tc.expect, got, tc.want)
+			}
+			if tc.want && rec.Code != http.StatusContinue {
+				t.Errorf("status after acceptUpload = %d, want %d", rec.Code, http.StatusContinue)
+			}
+		})
+	}
 }

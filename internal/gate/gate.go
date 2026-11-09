@@ -159,7 +159,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	release, req, waited, ok := h.admit(w, r)
+	release, req, waited, sent1xx, ok := h.admit(w, r)
 	if !ok {
 		return
 	}
@@ -182,34 +182,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	rec := &recorder{ResponseWriter: w}
 	upstreamStart := time.Now()
-	h.serveProxy(w, r, rec)
+	h.serveProxy(w, r, rec, sent1xx)
 	h.logRequest(r, req, rec, waited, time.Since(upstreamStart))
 }
 
 // admit resolves the request, admits it and returns the release for the caller
-// to defer, the resolved request, and the queue wait the admitter measured. It
-// reports false when it has already answered the client.
-func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (release func(), req Request, waited time.Duration, ok bool) {
+// to defer, the resolved request, the queue wait the admitter measured, and
+// whether an informational 100 was already written on w. It reports false when
+// it has already answered the client.
+func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (release func(), req Request, waited time.Duration, sent1xx, ok bool) {
 	// A nil admitter queues nothing, so the body is not read at all: only a
 	// real admission needs a weight.
 	if h.admitter == nil {
-		return func() {}, Request{}, 0, true
+		return func() {}, Request{}, 0, false, true
 	}
 	// The weight lives in the body, so the model must be read before the
 	// request can be queued. Ordering is deliberate here rather than incidental:
 	// accept the upload first, then peek, then acquire, then forward.
-	h.acceptUpload(w, r)
+	sent1xx = h.acceptUpload(w, r)
 
 	req = h.resolve(r)
 	if req.Weight <= 0 {
-		return func() {}, req, 0, true
+		return func() {}, req, 0, sent1xx, true
 	}
 	release, waited, err := h.admitter.Acquire(r.Context(), req.Weight)
 	if err != nil {
 		h.abort(w, r, err)
-		return nil, req, 0, false
+		return nil, req, 0, sent1xx, false
 	}
-	return release, req, waited, true
+	return release, req, waited, sent1xx, true
 }
 
 // acceptUpload answers an Expect: 100-continue offer before the body is peeked.
@@ -222,12 +223,18 @@ func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (release func(),
 // work because the body is what determines the weight. The unread remainder
 // stays in the socket, where the kernel applies backpressure, instead of in
 // slotgate's memory.
-func (h *Handler) acceptUpload(w http.ResponseWriter, r *http.Request) {
+//
+// It reports whether a 100 was written. That write happens on the raw writer
+// before the recording wrapper exists, so the recorder cannot see it, and a
+// later final status cannot stand in for it: the caller has to carry the fact
+// that this request has already sent a header.
+func (h *Handler) acceptUpload(w http.ResponseWriter, r *http.Request) bool {
 	if !expectsContinue(r) {
-		return
+		return false
 	}
 	// A 1xx response is informational: the handler keeps running afterwards.
 	w.WriteHeader(http.StatusContinue)
+	return true
 }
 
 // expectsContinue reports whether the client offered to wait for a 100 before

@@ -155,11 +155,12 @@ func (w *watchdog) warned() int64 {
 // after upstream may have been contacted, so a fault in the proxy path is a
 // failed request rather than a leaked slot or a dropped connection.
 //
-// The panic is re-raised after the response is written when the client started
-// with Expect: 100-continue and no final status has been sent: an informational
-// 1xx cannot stand in for a final response, and forwarding the panic to
-// net/http is what closes a connection whose response is not complete.
-func (h *Handler) serveProxy(w http.ResponseWriter, r *http.Request, rec *recorder) {
+// sent1xx reports that an informational 100 went out on this request before the
+// recorder existed, which the recorder cannot see. Such a response has no final
+// status, and a final status written after a 1xx is what net/http considers
+// superfluous, so a second one would be dropped. The panic is then re-raised
+// instead: it is what closes a connection whose response is not complete.
+func (h *Handler) serveProxy(w http.ResponseWriter, r *http.Request, rec *recorder, sent1xx bool) {
 	defer func() {
 		p := recover()
 		if p == nil {
@@ -175,7 +176,11 @@ func (h *Handler) serveProxy(w http.ResponseWriter, r *http.Request, rec *record
 			slog.String("path", r.URL.Path),
 			slog.String("panic", panicValue(p)),
 			slog.String("stack", string(debug.Stack())))
-		if rec.status() == http.StatusContinue {
+		// A 1xx is only informational: unless a final status has gone out, the
+		// response is incomplete and net/http must abort the connection. Both
+		// originals count, the 100 acceptUpload sent and any 1xx the proxy
+		// forwarded through the recorder.
+		if sent1xx || rec.status() == http.StatusContinue {
 			panic(p)
 		}
 		if rec.code == 0 {
