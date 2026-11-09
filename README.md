@@ -61,10 +61,9 @@ finish (RESEARCH.md section 5.3). When the head cannot fit the free remainder, l
 requests that do fit are admitted ahead of it, so the budget is not left idle behind
 one heavy request. `admission.starvation_ms` (default `30000`) bounds that bypass: once
 the head has waited that long it wins as soon as its whole weight is free, and no
-request behind it may take the freed slots first. `admission.starvation_ms` (default
-`30000`) bounds that bypass; `0` also means the default and config validation rejects a
-negative value, because the guard is the only thing keeping a heavy request from being
-passed over indefinitely.
+request behind it may take the freed slots first. `0` also means the default, and config
+validation rejects a negative value, because the guard is the only thing keeping a heavy
+request from being passed over indefinitely.
 
 Admission is event-driven: waiters block on a channel and only an acquire or a release
 re-runs admission, so there is no polling loop and no deadline timer. Each admitted

@@ -111,6 +111,11 @@ func (p *Pool) Waiting() int64 {
 // cannot ever fit or when ctx is done, and in both cases holds no capacity, so
 // a cancelled or impossible wait leaks nothing. Every successful Acquire must be
 // matched by exactly one Release.
+//
+// Cancellation takes priority over admission: a request whose ctx is done is
+// never reported as admitted, even when its grant and the cancellation land at
+// the same moment, because a dead client would hold the slot until its upstream
+// call failed.
 func (p *Pool) Acquire(ctx context.Context, weight int64) error {
 	if weight < 0 {
 		return fmt.Errorf("weight must be >= 0, got %d", weight)
@@ -123,6 +128,13 @@ func (p *Pool) Acquire(ctx context.Context, weight int64) error {
 	}
 
 	p.mu.Lock()
+	// A client that is already gone must not take capacity, not even the
+	// fast path: its upstream call would fail on the dead context and hold
+	// the slot until it did.
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
 	// Fast path: with nobody queued and the budget free, the request is
 	// admitted without queueing, overtaking anybody or arming a timer.
 	if len(p.waiters) == 0 && p.inUse+weight <= p.capacity {
@@ -135,7 +147,18 @@ func (p *Pool) Acquire(ctx context.Context, weight int64) error {
 	p.admit()
 	if w.granted {
 		p.mu.Unlock()
-		return nil
+		// The grant and the cancellation can have landed together, so a
+		// granted waiter re-checks the context instead of reporting a dead
+		// client as admitted.
+		err := ctx.Err()
+		if err == nil {
+			return nil
+		}
+		p.mu.Lock()
+		p.inUse -= weight
+		p.admit()
+		p.mu.Unlock()
+		return err
 	}
 	p.mu.Unlock()
 
@@ -145,6 +168,17 @@ func (p *Pool) Acquire(ctx context.Context, weight int64) error {
 	// idle. The caller blocks on its channel until an admitter grants it.
 	select {
 	case <-w.done:
+		// ctx.Done wins over w.done when both are ready: Go selects randomly
+		// between two ready cases, and a cancelled client must never be
+		// reported as admitted. The hand-back path below is shared with the
+		// blocking cancellation.
+		if err := ctx.Err(); err != nil {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			p.inUse -= weight
+			p.admit()
+			return err
+		}
 		return nil
 	case <-ctx.Done():
 	}

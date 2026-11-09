@@ -453,3 +453,64 @@ func TestGateReportsZeroWaitWhenUncontended(t *testing.T) {
 		}
 	})
 }
+
+// TestPoolAlreadyCancelledHoldsNoCapacity covers the dead-client case: a context
+// that is already done must never be admitted, not even into free capacity.
+func TestPoolAlreadyCancelledHoldsNoCapacity(t *testing.T) {
+	p := newTestPool(t, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := p.Acquire(ctx, 2); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Acquire with a cancelled context = %v, want context.Canceled", err)
+	}
+	if got := p.InUse(); got != 0 {
+		t.Errorf("InUse after a cancelled Acquire = %d, want 0", got)
+	}
+	if got := p.Waiting(); got != 0 {
+		t.Errorf("Waiting after a cancelled Acquire = %d, want 0", got)
+	}
+}
+
+// TestPoolCancelBeatsGrant proves a cancellation that lands with the grant is
+// never reported as an admission: the slot is handed straight back, so a client
+// that is gone cannot hold capacity. Go selects randomly between two ready
+// channels, so both orderings are covered: cancellation queued first, and the
+// grant applied before the waiter ran (the case where w.done and ctx.Done are
+// both ready when the caller wakes).
+func TestPoolCancelBeatsGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		order func(cancel, release func())
+	}{
+		{name: "cancel first", order: func(cancel, release func()) { cancel(); release() }},
+		{name: "grant first", order: func(cancel, release func()) { release(); cancel() }},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			p := newTestPool(t, 4)
+			for range 20 {
+				ctx, cancel := context.WithCancel(context.Background())
+				if err := p.Acquire(context.Background(), 4); err != nil {
+					t.Fatalf("%s: holder Acquire(4) = %v, want no error", tc.name, err)
+				}
+
+				errc := make(chan error, 1)
+				acquireAsync(ctx, p, 2, errc)
+				synctest.Wait()
+
+				tc.order(cancel, func() { p.Release(4) })
+
+				if err := <-errc; !errors.Is(err, context.Canceled) {
+					t.Fatalf("%s: Acquire granted and cancelled = %v, want context.Canceled", tc.name, err)
+				}
+				// The cancelled request must hand its weight back.
+				if got := p.InUse(); got != 0 {
+					t.Fatalf("%s: InUse after a cancelled grant = %d, want 0", tc.name, got)
+				}
+				if got := p.Waiting(); got != 0 {
+					t.Fatalf("%s: Waiting after a cancelled grant = %d, want 0", tc.name, got)
+				}
+			}
+		})
+	}
+}
