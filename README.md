@@ -3,6 +3,9 @@
 Local weighted-concurrency gate in front of an OpenAI-compatible provider
 (`https://api.electronhub.ai/v1`). See [RESEARCH.md](RESEARCH.md) for the design.
 
+Contributors: read [AGENTS.md](AGENTS.md) and the repository conventions in
+[docs/go-style.md](docs/go-style.md) before changing code.
+
 Status: **scaffold only.** The listener, config loader and graceful shutdown exist;
 proxying, weighted semaphore, retries and `/slots` do not yet.
 
