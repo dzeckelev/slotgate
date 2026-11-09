@@ -7,8 +7,9 @@ Contributors: read [AGENTS.md](AGENTS.md) and the repository conventions in
 [docs/go-style.md](docs/go-style.md) before changing code.
 
 Status: **scaffold only.** The listener, config loader, graceful shutdown, the
-pass-through streaming proxy and the request-start token bucket (`internal/limiter`)
-exist; the weighted semaphore, retries, `/slots` and model-weight lookup do not yet.
+pass-through streaming proxy, the request-start token bucket (`internal/limiter`) and
+the process-wide weighted slot pool with its `/slots` report exist; retries and
+model-weight lookup do not yet.
 
 ## Build and run
 
@@ -20,7 +21,8 @@ curl -s http://127.0.0.1:8790/healthz   # ok
 
 The proxy forwards `/v1/*` to the configured upstream unchanged: method, path, query
 string, headers (minus hop-by-hop ones) and body, with SSE responses flushed as they
-arrive instead of buffered. `/healthz` answers `ok` locally.
+arrive instead of buffered. `/healthz` answers `ok` locally, and `GET /slots` reports
+the weighted budget (`capacity`, `in_use`, `queued`) without consuming a slot.
 
 ## Configuration
 
