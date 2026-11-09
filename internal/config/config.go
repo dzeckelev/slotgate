@@ -67,6 +67,68 @@ type Config struct {
 	Admission     Admission          `yaml:"admission"`
 	HoldWarnMS    int                `yaml:"hold_warn_ms"`
 	Log           Log                `yaml:"log"`
+
+	// resolved caches the scaled weight table built by Load. It is derived
+	// state, not configuration, so it is unexported and not decoded from YAML.
+	resolved Table
+}
+
+// Table returns the resolved weight table. Load resolves and caches it once; a
+// Config built by Defaults (or adjusted in a test) resolves it on first use, so
+// the limiter and the proxy never re-scale floats per request.
+func (c Config) Table() (Table, error) {
+	if c.resolved.weights != nil {
+		return c.resolved, nil
+	}
+	return c.resolveTable()
+}
+
+// resolveTable scales capacity, default_weight and every model weight into the
+// integer table the limiter uses. Duplicate keys after normalization are
+// rejected: the table would otherwise resolve the same client model two ways.
+//
+// It does not rely on Validate having run, because Table() is public on any
+// Config. Every value is checked here: non-finite and out-of-range values are
+// errors, not conversions into a bogus integer.
+func (c Config) resolveTable() (Table, error) {
+	capacity, err := scaled(c.Capacity)
+	if err != nil {
+		return Table{}, fmt.Errorf("capacity: %w", err)
+	}
+	if capacity <= 0 {
+		return Table{}, fmt.Errorf("capacity must be > 0, got %v", c.Capacity)
+	}
+	defaultW, err := scaled(c.DefaultWeight)
+	if err != nil {
+		return Table{}, fmt.Errorf("default_weight: %w", err)
+	}
+	// An unlisted model must be admittable, or every request for it can only
+	// fail on context cancellation once the semaphore lands.
+	if defaultW > capacity {
+		return Table{}, fmt.Errorf("default_weight %v exceeds capacity %v", c.DefaultWeight, c.Capacity)
+	}
+	weights := make(map[string]int64, len(c.Weights))
+	origin := make(map[string]string, len(c.Weights))
+	for model, raw := range c.Weights {
+		key := normalizeModel(model)
+		if prev, ok := origin[key]; ok {
+			return Table{}, fmt.Errorf("weights[%q] and weights[%q] are the same model after normalization", prev, model)
+		}
+		origin[key] = model
+		w, err := scaled(raw)
+		if err != nil {
+			return Table{}, fmt.Errorf("weights[%q]: %w", model, err)
+		}
+		if w > capacity {
+			return Table{}, fmt.Errorf("weights[%q] = %v exceeds capacity %v", model, raw, c.Capacity)
+		}
+		weights[key] = w
+	}
+	return Table{
+		capacity: capacity,
+		defaultW: defaultW,
+		weights:  weights,
+	}, nil
 }
 
 // Starts configures the request-start token bucket.
@@ -111,6 +173,11 @@ func Load(path string) (Config, error) {
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
+	table, err := cfg.Table()
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.resolved = table
 	return cfg, nil
 }
 
@@ -170,12 +237,12 @@ func (c Config) Validate() error {
 	if !isFinite(c.Capacity) || c.Capacity <= 0 {
 		return fmt.Errorf("capacity must be finite and > 0, got %v", c.Capacity)
 	}
-	if !isFinite(c.DefaultWeight) || c.DefaultWeight < 0 {
-		return fmt.Errorf("default_weight must be finite and >= 0, got %v", c.DefaultWeight)
+	if !isFinite(c.DefaultWeight) || c.DefaultWeight <= 0 {
+		return fmt.Errorf("default_weight must be finite and > 0, got %v", c.DefaultWeight)
 	}
 	for model, w := range c.Weights {
-		if !isFinite(w) || w < 0 {
-			return fmt.Errorf("weights[%q] must be finite and >= 0, got %v", model, w)
+		if !isFinite(w) || w <= 0 {
+			return fmt.Errorf("weights[%q] must be finite and > 0, got %v", model, w)
 		}
 	}
 	if c.Starts.PerMinute <= 0 {
@@ -248,4 +315,69 @@ func isFinite(f float64) bool {
 // IsNotExist reports whether err means the config file was absent.
 func IsNotExist(err error) bool {
 	return errors.Is(err, fs.ErrNotExist)
+}
+
+// WeightScale is the factor that turns the fractional slot weights the user
+// configures into the integers the limiter works with (RESEARCH.md §5.1).
+// Capacity is scaled the same way, so a 5-slot plan runs a capacity-10
+// semaphore and no float arithmetic remains at runtime.
+const WeightScale = 2
+
+// Table is the resolved, integer-scaled weight table the limiter and the proxy
+// share. It is built once, at load time, so request paths never re-parse YAML
+// or scale floats.
+type Table struct {
+	capacity int64
+	defaultW int64
+	weights  map[string]int64
+}
+
+// Capacity is the scaled slot capacity, for example 10 for a 5-slot plan.
+func (t Table) Capacity() int64 { return t.capacity }
+
+// DefaultWeight is the scaled weight of an unlisted model.
+func (t Table) DefaultWeight() int64 { return t.defaultW }
+
+// Weight returns the scaled weight of model. Lookup order is exact match on the
+// configured name, then the same name trimmed and case-folded; an unlisted
+// model gets DefaultWeight.
+func (t Table) Weight(model string) int64 {
+	if w, ok := t.weights[model]; ok {
+		return w
+	}
+	if w, ok := t.weights[normalizeModel(model)]; ok {
+		return w
+	}
+	return t.defaultW
+}
+
+// maxScaledWeight is the exclusive upper bound on an unscaled slot weight.
+// float64(math.MaxInt64) rounds up to 2^63, so this is 2^62 exactly, and a
+// value at the bound would scale to 2^63, the first float64 int64 cannot
+// represent. The largest accepted value, the float64 below 2^62, still scales
+// to 2^63-2048.
+const maxScaledWeight = float64(math.MaxInt64) / WeightScale
+
+// scaled converts a configured slot weight into an integer, rounding up so a
+// positive weight never becomes zero slots. It rejects values it cannot
+// represent instead of letting Go's implementation-defined float-to-int
+// conversion produce a negative or truncated integer; callers cannot rely on
+// Validate having run first.
+func scaled(v float64) (int64, error) {
+	if !isFinite(v) {
+		return 0, fmt.Errorf("%v is not a finite number", v)
+	}
+	if v < 0 {
+		return 0, fmt.Errorf("%v must not be negative", v)
+	}
+	if v >= maxScaledWeight {
+		return 0, fmt.Errorf("%v is too large; it must be less than %v", v, maxScaledWeight)
+	}
+	return int64(math.Ceil(v * WeightScale)), nil
+}
+
+// normalizeModel trims surrounding space and case-folds so a client that sends
+// " GLM-5.3:dev " still hits the configured entry.
+func normalizeModel(model string) string {
+	return strings.ToLower(strings.TrimSpace(model))
 }

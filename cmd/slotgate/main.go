@@ -46,6 +46,10 @@ func run(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	table, err := cfg.Table()
+	if err != nil {
+		return err
+	}
 
 	logger := newLogger(cfg.Log, stderr)
 
@@ -55,7 +59,7 @@ func run(args []string, stderr io.Writer) error {
 		return enc.Encode(cfg)
 	}
 
-	handler := newPlaceholderHandler(cfg, logger)
+	handler := newPlaceholderHandler(cfg, table, logger)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -68,7 +72,9 @@ func run(args []string, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.Listen, err)
 	}
-	logger.Info("listening", "addr", ln.Addr().String(), "upstream", cfg.Upstream, "capacity", cfg.Capacity)
+	logger.Info("listening", "addr", ln.Addr().String(), "upstream", cfg.Upstream,
+		"capacity", cfg.Capacity, "scaled_capacity", table.Capacity(),
+		"scaled_default_weight", table.DefaultWeight())
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -117,8 +123,9 @@ func newLogger(cfg config.Log, w io.Writer) *slog.Logger {
 
 // newPlaceholderHandler is a stand-in for the real proxy: /healthz reports
 // liveness, everything else returns 501 so the scaffold is not mistaken for a
-// working gate.
-func newPlaceholderHandler(cfg config.Config, logger *slog.Logger) http.Handler {
+// working gate. The resolved weight table arrives pre-parsed so the proxy and
+// limiter never re-read configuration per request.
+func newPlaceholderHandler(cfg config.Config, table config.Table, logger *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
