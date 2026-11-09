@@ -86,10 +86,26 @@ func (c Config) Table() (Table, error) {
 // resolveTable scales capacity, default_weight and every model weight into the
 // integer table the limiter uses. Duplicate keys after normalization are
 // rejected: the table would otherwise resolve the same client model two ways.
+//
+// It does not rely on Validate having run, because Table() is public on any
+// Config. Every value is checked here: non-finite and out-of-range values are
+// errors, not conversions into a bogus integer.
 func (c Config) resolveTable() (Table, error) {
-	capacity := scaled(c.Capacity)
+	capacity, err := scaled(c.Capacity)
+	if err != nil {
+		return Table{}, fmt.Errorf("capacity: %w", err)
+	}
 	if capacity <= 0 {
 		return Table{}, fmt.Errorf("capacity must be > 0, got %v", c.Capacity)
+	}
+	defaultW, err := scaled(c.DefaultWeight)
+	if err != nil {
+		return Table{}, fmt.Errorf("default_weight: %w", err)
+	}
+	// An unlisted model must be admittable, or every request for it can only
+	// fail on context cancellation once the semaphore lands.
+	if defaultW > capacity {
+		return Table{}, fmt.Errorf("default_weight %v exceeds capacity %v", c.DefaultWeight, c.Capacity)
 	}
 	weights := make(map[string]int64, len(c.Weights))
 	origin := make(map[string]string, len(c.Weights))
@@ -99,7 +115,10 @@ func (c Config) resolveTable() (Table, error) {
 			return Table{}, fmt.Errorf("weights[%q] and weights[%q] are the same model after normalization", prev, model)
 		}
 		origin[key] = model
-		w := scaled(raw)
+		w, err := scaled(raw)
+		if err != nil {
+			return Table{}, fmt.Errorf("weights[%q]: %w", model, err)
+		}
 		if w > capacity {
 			return Table{}, fmt.Errorf("weights[%q] = %v exceeds capacity %v", model, raw, c.Capacity)
 		}
@@ -107,7 +126,7 @@ func (c Config) resolveTable() (Table, error) {
 	}
 	return Table{
 		capacity: capacity,
-		defaultW: scaled(c.DefaultWeight),
+		defaultW: defaultW,
 		weights:  weights,
 	}, nil
 }
@@ -332,11 +351,26 @@ func (t Table) Weight(model string) int64 {
 	return t.defaultW
 }
 
+// maxScaledWeight is the largest slot weight that still converts to int64
+// after scaling. Anything above it is a configuration mistake, not a weight.
+const maxScaledWeight = float64(math.MaxInt64) / WeightScale
+
 // scaled converts a configured slot weight into an integer, rounding up so a
-// positive weight never becomes zero slots. The caller has already checked that
-// v is finite.
-func scaled(v float64) int64 {
-	return int64(math.Ceil(v * WeightScale))
+// positive weight never becomes zero slots. It rejects values it cannot
+// represent instead of letting Go's implementation-defined float-to-int
+// conversion produce a negative or truncated integer; callers cannot rely on
+// Validate having run first.
+func scaled(v float64) (int64, error) {
+	if !isFinite(v) {
+		return 0, fmt.Errorf("%v is not a finite number", v)
+	}
+	if v < 0 {
+		return 0, fmt.Errorf("%v must not be negative", v)
+	}
+	if v > maxScaledWeight {
+		return 0, fmt.Errorf("%v is too large; the maximum is %v", v, maxScaledWeight)
+	}
+	return int64(math.Ceil(v * WeightScale)), nil
 }
 
 // normalizeModel trims surrounding space and case-folds so a client that sends

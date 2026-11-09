@@ -41,9 +41,12 @@ float arithmetic per request. A model missing from the table uses `default_weigh
 (one slot by default).
 
 Validation is fatal at load time: every weight and `default_weight` must be `> 0`,
-`capacity` must be `> 0`, no weight may exceed `capacity`, and two entries that
-normalize to the same model name (trimmed, case-folded) are rejected. The resolved
-table is built once and handed to the limiter and the proxy.
+`capacity` must be `> 0`, no weight and no `default_weight` may exceed `capacity`,
+values must be representable as integers after scaling, and two entries that
+normalize to the same model name (trimmed, case-folded) are rejected. The
+`default_weight` bound matters: an unlisted model heavier than the whole capacity
+could never be admitted. The resolved table is built once and handed to the
+limiter and the proxy.
 
 Env overrides (applied after the file):
 

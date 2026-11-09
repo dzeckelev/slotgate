@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -293,6 +294,10 @@ func TestTableRejects(t *testing.T) {
 		want string
 	}{
 		{name: "weight above capacity", yaml: "capacity: 1\nweights: {m: 2}\n", want: "exceeds capacity"},
+		{name: "default weight above capacity", yaml: "capacity: 1\ndefault_weight: 2\n", want: "default_weight 2 exceeds capacity 1"},
+		{name: "huge weight does not wrap negative", yaml: "weights: {m: 1e300}\n", want: "too large"},
+		{name: "huge default weight", yaml: "default_weight: 1e300\n", want: "too large"},
+		{name: "huge capacity", yaml: "capacity: 1e300\n", want: "too large"},
 		{name: "negative weight", yaml: "weights: {m: -1}\n", want: "weights"},
 		{name: "zero weight", yaml: "weights: {m: 0}\n", want: "weights"},
 		{name: "zero default weight", yaml: "default_weight: 0\n", want: "default_weight"},
@@ -307,6 +312,73 @@ func TestTableRejects(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error %q does not mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestScaled(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      float64
+		want    int64
+		wantErr string
+	}{
+		{name: "half slot", in: 0.5, want: 1},
+		{name: "quarter rounds up", in: 0.25, want: 1},
+		{name: "whole slot", in: 2, want: 4},
+		{name: "zero", in: 0, want: 0},
+		{name: "negative", in: -1, wantErr: "must not be negative"},
+		{name: "nan", in: math.NaN(), wantErr: "not a finite number"},
+		{name: "positive infinity", in: math.Inf(1), wantErr: "not a finite number"},
+		{name: "negative infinity", in: math.Inf(-1), wantErr: "not a finite number"},
+		{name: "float64 overflow", in: 1e300, wantErr: "too large"},
+		{name: "just above max", in: maxScaledWeight * 2, wantErr: "too large"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := scaled(tc.in)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("scaled(%v) error = %v, want error mentioning %q", tc.in, err, tc.wantErr)
+				}
+				if got != 0 {
+					t.Errorf("scaled(%v) = %d on error, want 0", tc.in, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("scaled(%v): %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Errorf("scaled(%v) = %d, want %d", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestTableRejectsWithoutValidate covers the documented Table() use on a
+// Config that never went through Load, so Validate has not run.
+func TestTableRejectsWithoutValidate(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{name: "nan weight", mutate: func(c *Config) { c.Weights["m"] = math.NaN() }, want: "not a finite number"},
+		{name: "overflowing weight", mutate: func(c *Config) { c.Weights["m"] = 1e300 }, want: "too large"},
+		{name: "negative weight", mutate: func(c *Config) { c.Weights["m"] = -1 }, want: "must not be negative"},
+		{name: "nan capacity", mutate: func(c *Config) { c.Capacity = math.NaN() }, want: "capacity"},
+		{name: "zero capacity", mutate: func(c *Config) { c.Capacity = 0 }, want: "capacity must be > 0"},
+		{name: "default above capacity", mutate: func(c *Config) { c.Capacity = 1; c.DefaultWeight = 2 }, want: "default_weight 2 exceeds capacity 1"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Defaults()
+			cfg.resolved = Table{}
+			tc.mutate(&cfg)
+			if _, err := cfg.Table(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Table() error = %v, want error mentioning %q", err, tc.want)
 			}
 		})
 	}
