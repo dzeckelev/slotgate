@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func newTestPool(t *testing.T, capacity int64) *Pool {
@@ -189,5 +190,35 @@ func TestPoolCancelledWaitLeaksNoCapacity(t *testing.T) {
 			t.Fatalf("Acquire the full budget after a cancelled wait: %v", err)
 		}
 		p.Release(10)
+	})
+}
+
+// TestPoolOldestWaitForgetsCancelledWait keeps a cancelled wait out of the
+// report: it is no longer waiting, so it must not inflate the latency signal.
+func TestPoolOldestWaitForgetsCancelledWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newTestPool(t, 2)
+		if err := p.Acquire(context.Background(), 2); err != nil {
+			t.Fatalf("Acquire whole capacity: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := make(chan error, 1)
+		go func() { errc <- p.Acquire(ctx, 2) }()
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := p.OldestWait(); got == 0 {
+			t.Fatal("OldestWait while a request is queued = 0, want > 0")
+		}
+
+		cancel()
+		if err := <-errc; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Acquire after cancel = %v, want context.Canceled", err)
+		}
+		if got := p.OldestWait(); got != 0 {
+			t.Errorf("OldestWait after the only wait was cancelled = %v, want 0", got)
+		}
+		p.Release(2)
 	})
 }
