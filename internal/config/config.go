@@ -351,8 +351,11 @@ func (t Table) Weight(model string) int64 {
 	return t.defaultW
 }
 
-// maxScaledWeight is the largest slot weight that still converts to int64
-// after scaling. Anything above it is a configuration mistake, not a weight.
+// maxScaledWeight is the exclusive upper bound on an unscaled slot weight.
+// float64(math.MaxInt64) rounds up to 2^63, so this is 2^62 exactly, and a
+// value at the bound would scale to 2^63, the first float64 int64 cannot
+// represent. The largest accepted value, the float64 below 2^62, still scales
+// to 2^63-2048.
 const maxScaledWeight = float64(math.MaxInt64) / WeightScale
 
 // scaled converts a configured slot weight into an integer, rounding up so a
@@ -367,8 +370,8 @@ func scaled(v float64) (int64, error) {
 	if v < 0 {
 		return 0, fmt.Errorf("%v must not be negative", v)
 	}
-	if v > maxScaledWeight {
-		return 0, fmt.Errorf("%v is too large; the maximum is %v", v, maxScaledWeight)
+	if v >= maxScaledWeight {
+		return 0, fmt.Errorf("%v is too large; it must be less than %v", v, maxScaledWeight)
 	}
 	return int64(math.Ceil(v * WeightScale)), nil
 }

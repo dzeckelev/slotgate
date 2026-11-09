@@ -333,7 +333,9 @@ func TestScaled(t *testing.T) {
 		{name: "positive infinity", in: math.Inf(1), wantErr: "not a finite number"},
 		{name: "negative infinity", in: math.Inf(-1), wantErr: "not a finite number"},
 		{name: "float64 overflow", in: 1e300, wantErr: "too large"},
+		{name: "at max bound", in: maxScaledWeight, wantErr: "too large"},
 		{name: "just above max", in: maxScaledWeight * 2, wantErr: "too large"},
+		{name: "just below max bound", in: math.Nextafter(maxScaledWeight, -1), want: int64(math.Ceil(math.Nextafter(maxScaledWeight, -1) * WeightScale))},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
