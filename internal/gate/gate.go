@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"slotgate/internal/limiter"
 )
 
 // An admitter applies slotgate's admission limits and owns the release of
@@ -34,16 +36,21 @@ type admitter interface {
 	// The capacity outlives this call, so the returned release is the new
 	// owner of any derived context: the caller must call it exactly once, after
 	// the response body has been consumed or closed.
-	Acquire(ctx context.Context, weight int64) (release func(), waited time.Duration, err error)
+	Acquire(ctx context.Context, weight int64, priority limiter.Priority) (release func(), waited time.Duration, err error)
 }
 
 // Request is what admission resolved from a request: the model named in its
-// body, if any, and the scaled slot weight it consumes.
+// body, if any, the scaled slot weight it consumes, and its admission priority
+// from the optional request-kind header (RESEARCH.md section 5.6).
 type Request struct {
 	// Model is the client model name, or "" when the request names none.
 	Model string
 	// Weight is the scaled slot weight; 0 means the request must not queue.
 	Weight int64
+	// Priority is the admission priority. The zero value is
+	// limiter.PriorityPrimary, so a request without the header competes for
+	// capacity exactly as it did before the header existed.
+	Priority limiter.Priority
 }
 
 // A Budget reports the weighted slot budget that /slots exposes. It is
@@ -186,7 +193,7 @@ func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (release func(),
 	if req.Weight <= 0 {
 		return func() {}, req, 0, true
 	}
-	release, waited, err := h.admitter.Acquire(r.Context(), req.Weight)
+	release, waited, err := h.admitter.Acquire(r.Context(), req.Weight, req.Priority)
 	if err != nil {
 		h.abort(w, r, err)
 		return nil, req, 0, false
@@ -265,6 +272,7 @@ func (h *Handler) logRequest(r *http.Request, req Request, rec *recorder, waited
 		slog.String("path", r.URL.Path),
 		slog.String("model", req.Model),
 		slog.Int64("weight", req.Weight),
+		slog.String("kind", priorityName(req.Priority)),
 		slog.Int64("waited_ms", waited.Milliseconds()),
 		slog.Int("status", rec.status()),
 		slog.Int64("upstream_ms", upstream.Milliseconds()),

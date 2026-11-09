@@ -219,8 +219,31 @@ budget, so pointing it at `127.0.0.1:8790/v1` would have slotgate spend and hold
 for requests that never touch the provider, throttling requests for no reason. Leave
 those providers on their own `baseURL`.
 
-`x-slotgate-kind` (RESEARCH.md section 5.6) is not read by slotgate: kinds are not
-prioritised, and every request queues on the same budget. That is expected today.
+### Optional request-kind priority
+
+slotgate reads one optional request header, `x-slotgate-kind` (RESEARCH.md section
+5.6). It is a hint for admission order only; it never changes the budget, the weights
+or the response.
+
+| value        | priority   |
+| ------------ | ---------- |
+| `primary`    | foreground |
+| `generate`   | foreground |
+| `title`      | background |
+| `compaction` | background |
+| absent       | foreground |
+| unknown      | foreground |
+
+Foreground requests queue exactly as before: FIFO with out-of-order admission into
+the free remainder and the starvation guard. Background requests are admitted only
+when no foreground request is waiting, so title generation and compaction cannot
+delay an agent turn. The starvation guard still applies to them: a background
+request that has waited `admission.starvation_ms` (default 30 s) is admitted as soon
+as its weight fits, so mixed traffic cannot starve it.
+
+An absent or unknown value behaves as `primary`, and the header is forwarded
+upstream unchanged like every other non-hop-by-hop header. OpenCode does not send it
+today, so nothing changes for a client that ignores this section.
 
 ### Serialised subagents are intended
 

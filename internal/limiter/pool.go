@@ -25,6 +25,24 @@ type Options struct {
 	Starvation time.Duration
 }
 
+// Priority is the admission priority of one Acquire (RESEARCH.md section 5.6).
+// The zero value is PriorityPrimary, so a caller that does not name a priority
+// and a request without the optional request-kind header compete for capacity
+// exactly as they did before priority existed.
+type Priority int
+
+const (
+	// PriorityPrimary is foreground work: agent turns and generate calls. It
+	// is admitted as soon as its weight fits, subject only to the starvation
+	// guard, and without regard to background waiters queued behind it.
+	PriorityPrimary Priority = iota
+	// PriorityBackground is title generation and compaction. It is admitted
+	// only when no primary request is waiting, so background work cannot
+	// delay foreground work, unless it is the overdue head: the starvation
+	// guard still bounds a background wait, so it cannot starve either.
+	PriorityBackground
+)
+
 // Pool is slotgate's process-wide weighted slot budget (RESEARCH.md section
 // 5.1). One instance is shared by every request in the process, so the local
 // view of the capacity decides when a request may go upstream; the provider's
@@ -41,10 +59,15 @@ type Options struct {
 // full weight is free. A head that waited longer still wins over a request that
 // only fits the remainder.
 //
+// Background waiters (see Priority) are only admitted while no primary waiter
+// is queued, except an overdue background head, which wins by the starvation
+// guard. A queue of primary waiters therefore behaves exactly as it did before
+// priorities existed, and mixed traffic is ordered primary first.
+//
 // Admission is event-driven: a caller blocks on its own channel, and only
-// Acquire and Release run admit, under the mutex. There is no polling loop and
-// no deadline timer, because the starvation threshold only restricts admission
-// and every Release re-runs admit.
+// Acquire, AcquireWith and Release run admit, under the mutex. There is no
+// polling loop and no deadline timer, because the starvation threshold only
+// restricts admission and every Release re-runs admit.
 //
 // Pool is safe for concurrent use.
 type Pool struct {
@@ -62,10 +85,11 @@ type Pool struct {
 // waiter is one queued Acquire. done is buffered so an admitter that is still
 // holding the mutex never blocks on waking a caller.
 type waiter struct {
-	weight  int64
-	queued  time.Time
-	done    chan struct{}
-	granted bool
+	weight   int64
+	priority Priority
+	queued   time.Time
+	done     chan struct{}
+	granted  bool
 }
 
 // NewPool returns a pool whose scaled capacity is capacity and whose starvation
@@ -107,16 +131,29 @@ func (p *Pool) Waiting() int64 {
 	return int64(len(p.waiters))
 }
 
-// Acquire blocks until weight slots are held. It returns an error when weight
-// cannot ever fit or when ctx is done, and in both cases holds no capacity, so
-// a cancelled or impossible wait leaks nothing. Every successful Acquire must be
-// matched by exactly one Release.
+// Acquire blocks until weight slots are held at PriorityPrimary. It is the
+// default for callers that do not name a kind: an absent or unknown request
+// kind is primary, so this is exactly the pre-priority behaviour.
+func (p *Pool) Acquire(ctx context.Context, weight int64) error {
+	return p.AcquireWith(ctx, weight, PriorityPrimary)
+}
+
+// AcquireWith blocks until weight slots are held at priority. It returns an
+// error when weight cannot ever fit or when ctx is done, and in both cases holds
+// no capacity, so a cancelled or impossible wait leaks nothing. Every
+// successful AcquireWith must be matched by exactly one Release.
+//
+// An unknown priority value is treated as PriorityPrimary, so a bad caller
+// value can never disable admission.
 //
 // Cancellation takes priority over admission: a request whose ctx is done is
 // never reported as admitted, even when its grant and the cancellation land at
 // the same moment, because a dead client would hold the slot until its upstream
 // call failed.
-func (p *Pool) Acquire(ctx context.Context, weight int64) error {
+func (p *Pool) AcquireWith(ctx context.Context, weight int64, priority Priority) error {
+	if priority != PriorityBackground {
+		priority = PriorityPrimary
+	}
 	if weight < 0 {
 		return fmt.Errorf("weight must be >= 0, got %d", weight)
 	}
@@ -142,7 +179,7 @@ func (p *Pool) Acquire(ctx context.Context, weight int64) error {
 		p.mu.Unlock()
 		return nil
 	}
-	w := &waiter{weight: weight, queued: p.now(), done: make(chan struct{}, 1)}
+	w := &waiter{weight: weight, priority: priority, queued: p.now(), done: make(chan struct{}, 1)}
 	p.waiters = append(p.waiters, w)
 	p.admit()
 	if w.granted {
@@ -215,36 +252,88 @@ func (p *Pool) Release(weight int64) {
 //
 // The queue is scanned in order, and every waiter that fits the free remainder
 // is admitted. That is what admits a later, lighter request ahead of a heavy
-// head, so the budget does not idle behind it. The one exception is a head past
-// the starvation deadline: it is admitted as soon as its whole weight is free,
-// and nothing behind it may take the freed remainder first, which is what bounds
-// how long a heavy head is passed over (RESEARCH.md section 5.3).
+// head, so the budget does not idle behind it. Two rules bound the scan:
 //
-// The scan only proceeds past a waiter that does not fit, and every grant
-// consumes weight, so it terminates and never polls.
+//   - The starvation guard: a head past the starvation deadline is admitted as
+//     soon as its whole weight is free, and nothing behind it may take the freed
+//     remainder first, which is what bounds how long a heavy head is passed over
+//     (RESEARCH.md section 5.3). The same guard admits an overdue background
+//     head, so background work cannot starve behind a stream of primaries.
+//   - Priority: while any primary waiter is queued, a background waiter is
+//     passed over, so background work never delays foreground work. Once no
+//     primary is left waiting (or was ever queued), background waiters take the
+//     remainder in queue order like any other request (RESEARCH.md section 5.6).
+//
+// The scan only proceeds past a waiter that does not fit or that priority holds
+// back, and every grant consumes weight, so it terminates and never polls.
 func (p *Pool) admit() {
 	now := p.now()
-	for i := 0; i < len(p.waiters); {
+	primaries := p.primaryWaiters()
+	for {
 		free := p.capacity - p.inUse
-		if free <= 0 {
+		if free <= 0 || len(p.waiters) == 0 {
 			return
 		}
-		w := p.waiters[i]
-		if w.weight > free {
-			// This waiter needs the whole budget; a later, lighter one may
-			// still fit the remainder.
-			i++
+		// The head past its deadline wins the next free weight, whatever its
+		// priority: nothing behind it is admitted first.
+		if p.overdue(now) {
+			head := p.waiters[0]
+			if head.weight > free {
+				return
+			}
+			p.grant(0)
+			if head.priority == PriorityPrimary {
+				primaries--
+			}
 			continue
 		}
-		if i > 0 && p.overdue(now) {
+		i := p.remaining(free, primaries)
+		if i < 0 {
 			return
 		}
-		w.granted = true
-		p.inUse += w.weight
-		p.waiters = append(p.waiters[:i], p.waiters[i+1:]...)
-		close(w.done)
-		// The granted waiter is gone, so the next one is at the same index.
+		if p.waiters[i].priority == PriorityPrimary {
+			primaries--
+		}
+		p.grant(i)
 	}
+}
+
+// remaining returns the index of the first waiter that fits free and is
+// eligible to be admitted, or -1 when none is. Background waiters are passed
+// over while primary is the number of queued primary waiters above zero. p.mu
+// must be held.
+func (p *Pool) remaining(free int64, primary int) int {
+	for i, w := range p.waiters {
+		if w.weight > free {
+			continue
+		}
+		if w.priority == PriorityBackground && primary > 0 {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+// primaryWaiters counts the queued primary requests. p.mu must be held.
+func (p *Pool) primaryWaiters() int {
+	n := 0
+	for _, w := range p.waiters {
+		if w.priority != PriorityBackground {
+			n++
+		}
+	}
+	return n
+}
+
+// grant admits the waiter at index i, removes it from the queue and wakes it.
+// p.mu must be held.
+func (p *Pool) grant(i int) {
+	w := p.waiters[i]
+	w.granted = true
+	p.inUse += w.weight
+	p.waiters = append(p.waiters[:i], p.waiters[i+1:]...)
+	close(w.done)
 }
 
 // overdue reports whether the head of the queue has waited at least the
