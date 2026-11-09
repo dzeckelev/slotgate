@@ -1,0 +1,16 @@
+listen: 127.0.0.1:8790
+upstream: https://api.electronhub.ai/v1
+capacity: 5                 # slots; lower to 4 if provider ledger drifts upward
+weights:
+  glm-5.3:dev: 2
+  deepseek-v4.1-flash:dev: 1
+  minimax-m2.7:dev: 1
+  qwen3.8-27b:dev: 1
+  mimo-v2.6-flash:dev: 0.5
+  glm-5.3-flash:dev: 0.5
+default_weight: 1
+starts: { per_minute: 20, burst: 8 }
+retry: { attempts: 3, base_delay_ms: 800, max_delay_ms: 15000 }
+admission: { starvation_ms: 30000 }
+hold_warn_ms: 900000
+log: { format: text, level: info }
