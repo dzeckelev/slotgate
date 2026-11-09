@@ -30,6 +30,21 @@ invalid values are fatal, so the process fails fast with a clear message.
 
 See [slotgate.example.yaml](slotgate.example.yaml) for every supported key.
 
+### Weights
+
+`weights` maps a model name to the slots one request holds. The provider documents
+only a heavy/light split, so the exact values here are configuration, never
+hardcoded. Fractional weights are allowed: slotgate scales `capacity`,
+`default_weight` and every weight by 2 at load time and rounds up, so the limiter
+runs on integers (`capacity: 5` → 10, `2` → 4, `1` → 2, `0.5` → 1) and never does
+float arithmetic per request. A model missing from the table uses `default_weight`
+(one slot by default).
+
+Validation is fatal at load time: every weight and `default_weight` must be `> 0`,
+`capacity` must be `> 0`, no weight may exceed `capacity`, and two entries that
+normalize to the same model name (trimmed, case-folded) are rejected. The resolved
+table is built once and handed to the limiter and the proxy.
+
 Env overrides (applied after the file):
 
 | variable            | effect                       |

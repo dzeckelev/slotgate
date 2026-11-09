@@ -183,3 +183,131 @@ func TestWildcardListenValid(t *testing.T) {
 		t.Fatalf("listen = %q, want :8790", cfg.Listen)
 	}
 }
+
+func TestLoadDefaultTable(t *testing.T) {
+	clearEnv(t)
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	table, err := cfg.Table()
+	if err != nil {
+		t.Fatalf("Table: %v", err)
+	}
+	if got, want := table.Capacity(), int64(10); got != want {
+		t.Errorf("Table.Capacity() = %d, want %d", got, want)
+	}
+	if got, want := table.DefaultWeight(), int64(2); got != want {
+		t.Errorf("Table.DefaultWeight() = %d, want %d", got, want)
+	}
+	tests := []struct {
+		model string
+		want  int64
+	}{
+		{model: "glm-5.3:dev", want: 4},
+		{model: "deepseek-v4.1-flash:dev", want: 2},
+		{model: "minimax-m2.7:dev", want: 2},
+		{model: "qwen3.8-27b:dev", want: 2},
+		{model: "mimo-v2.6-flash:dev", want: 1},
+		{model: "glm-5.3-flash:dev", want: 1},
+		{model: "unlisted:dev", want: 2},    // default_weight 1 slot
+		{model: "", want: 2},                // empty model gets the default
+		{model: "  glm-5.3:dev  ", want: 4}, // trimmed
+		{model: "GLM-5.3:DEV", want: 4},     // case-folded
+	}
+	for _, tc := range tests {
+		t.Run(tc.model, func(t *testing.T) {
+			if got := table.Weight(tc.model); got != tc.want {
+				t.Errorf("Table.Weight(%q) = %d, want %d", tc.model, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTableScaling(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		model   string
+		wantCap int64
+		wantDef int64
+		wantW   int64
+	}{
+		{name: "half slot halves nothing", yaml: "capacity: 5\nweights: {tiny:dev: 0.5}\n", model: "tiny:dev", wantCap: 10, wantDef: 2, wantW: 1},
+		{name: "quarter weight rounds up", yaml: "capacity: 4\nweights: {tiny:dev: 0.25}\n", model: "tiny:dev", wantCap: 8, wantDef: 2, wantW: 1},
+		{name: "whole slot", yaml: "capacity: 5\nweights: {m: 1}\n", model: "m", wantCap: 10, wantDef: 2, wantW: 2},
+		{name: "fractional capacity", yaml: "capacity: 2.5\n", model: "x", wantCap: 5, wantDef: 2, wantW: 2},
+		{name: "fractional default", yaml: "default_weight: 0.5\n", model: "x", wantCap: 10, wantDef: 1, wantW: 1},
+		{name: "weight at capacity", yaml: "capacity: 5\nweights: {m: 5}\n", model: "m", wantCap: 10, wantDef: 2, wantW: 10},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnv(t)
+			cfg, err := Load(writeConfig(t, tc.yaml))
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			table, err := cfg.Table()
+			if err != nil {
+				t.Fatalf("Table: %v", err)
+			}
+			if got := table.Capacity(); got != tc.wantCap {
+				t.Errorf("Table.Capacity() = %d, want %d", got, tc.wantCap)
+			}
+			if got := table.DefaultWeight(); got != tc.wantDef {
+				t.Errorf("Table.DefaultWeight() = %d, want %d", got, tc.wantDef)
+			}
+			if got := table.Weight(tc.model); got != tc.wantW {
+				t.Errorf("Table.Weight(%q) = %d, want %d", tc.model, got, tc.wantW)
+			}
+		})
+	}
+}
+
+func TestLoadResolvesTableOnce(t *testing.T) {
+	clearEnv(t)
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// Load must have resolved the table already, so the limiter and the proxy
+	// get it without any re-parsing.
+	if cfg.resolved.weights == nil {
+		t.Fatal("Load left the weight table unresolved, want resolved")
+	}
+	// Mutating the raw config afterwards must not change the resolved table.
+	cfg.Weights["glm-5.3:dev"] = 1
+	table, err := cfg.Table()
+	if err != nil {
+		t.Fatalf("Table: %v", err)
+	}
+	if got, want := table.Weight("glm-5.3:dev"), int64(4); got != want {
+		t.Errorf("Table.Weight(%q) = %d, want %d from the table resolved at load", "glm-5.3:dev", got, want)
+	}
+}
+
+func TestTableRejects(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{name: "weight above capacity", yaml: "capacity: 1\nweights: {m: 2}\n", want: "exceeds capacity"},
+		{name: "negative weight", yaml: "weights: {m: -1}\n", want: "weights"},
+		{name: "zero weight", yaml: "weights: {m: 0}\n", want: "weights"},
+		{name: "zero default weight", yaml: "default_weight: 0\n", want: "default_weight"},
+		{name: "duplicate after trim and case", yaml: "weights: {\"glm:dev\": 1, \" GLM:DEV \": 1}\n", want: "same model after normalization"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnv(t)
+			_, err := Load(writeConfig(t, tc.yaml))
+			if err == nil {
+				t.Fatal("want error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not mention %q", err, tc.want)
+			}
+		})
+	}
+}
