@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -136,7 +137,7 @@ func TestHealthzAndSlotsAnswerWhileSaturated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config.Defaults().Table(): %v", err)
 	}
-	srv := httptest.NewServer(newHandler(upstream, table, slog.New(slog.DiscardHandler), pool, config.Starts{PerMinute: 20, Burst: 8}))
+	srv := httptest.NewServer(newHandler(upstream, table, slog.New(slog.DiscardHandler), pool, config.Starts{PerMinute: 20, Burst: 8}, 0))
 	defer srv.Close()
 	client := &http.Client{Timeout: 5 * time.Second}
 
@@ -168,6 +169,30 @@ func TestHealthzAndSlotsAnswerWhileSaturated(t *testing.T) {
 	}
 	if slots.Queued != 0 {
 		t.Errorf("GET /slots queued = %d, want 0 with nobody waiting", slots.Queued)
+	}
+}
+
+// TestHoldWarnThreshold maps hold_warn_ms onto the gate's threshold: the
+// documented default is 15 minutes, and a non-positive setting disables the
+// warning rather than warning immediately.
+func TestHoldWarnThreshold(t *testing.T) {
+	tests := []struct {
+		in   int
+		want time.Duration
+	}{
+		{in: 900000, want: 15 * time.Minute},
+		{in: 1, want: time.Millisecond},
+		{in: 0, want: -1},
+		{in: -5, want: -1},
+	}
+	for _, tc := range tests {
+		t.Run(strconv.Itoa(tc.in), func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.HoldWarnMS = tc.in
+			if got := holdWarn(cfg); got != tc.want {
+				t.Errorf("holdWarn(hold_warn_ms=%d) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
 	}
 }
 

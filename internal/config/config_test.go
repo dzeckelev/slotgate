@@ -46,6 +46,10 @@ func TestLoadNoPathUsesDefaults(t *testing.T) {
 	if cfg.Capacity != 5 {
 		t.Fatalf("capacity = %v, want 5", cfg.Capacity)
 	}
+	// RESEARCH.md section 5.2: the documented default hold warning is 15 minutes.
+	if got, want := cfg.HoldWarnMS, 900000; got != want {
+		t.Fatalf("hold_warn_ms = %d, want %d", got, want)
+	}
 }
 
 func TestLoadFileOverridesDefaults(t *testing.T) {
@@ -79,6 +83,9 @@ log: {format: json, level: debug}
 	}
 	if cfg.Log.Format != "json" || cfg.Log.Level != "debug" {
 		t.Fatalf("log not applied: %+v", cfg.Log)
+	}
+	if got, want := cfg.HoldWarnMS, 60000; got != want {
+		t.Fatalf("hold_warn_ms = %d, want %d", got, want)
 	}
 }
 
@@ -142,6 +149,9 @@ func TestInvalidConfigFailsFast(t *testing.T) {
 		{name: "bad upstream scheme", yaml: "upstream: ftp://x/v1\n", want: "upstream"},
 		{name: "bad log level", yaml: "log: {level: loud}\n", want: "log.level"},
 		{name: "bad starts", yaml: "starts: {per_minute: 0, burst: 1}\n", want: "starts.per_minute"},
+		{name: "negative hold warn", yaml: "hold_warn_ms: -1\n", want: "hold_warn_ms"},
+		{name: "fractional hold warn", yaml: "hold_warn_ms: \"1500.5\"\n", want: "parse config"},
+		{name: "hold warn overflow", yaml: "hold_warn_ms: 1e30\n", want: "parse config"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -78,7 +78,7 @@ func run(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	handler := newHandler(upstream, table, logger, pool, cfg.Starts)
+	handler := newHandler(upstream, table, logger, pool, cfg.Starts, holdWarn(cfg))
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -123,6 +123,17 @@ func run(args []string, stderr io.Writer) error {
 	return nil
 }
 
+// holdWarn is the slot-hold warning threshold from hold_warn_ms (RESEARCH.md
+// section 5.2). A non-positive value disables the warning, matching the gate's
+// own rule for Options.HoldWarn: config defaults it to 15 minutes, so zero only
+// appears when a user asks for silence explicitly.
+func holdWarn(cfg config.Config) time.Duration {
+	if cfg.HoldWarnMS <= 0 {
+		return -1
+	}
+	return time.Duration(cfg.HoldWarnMS) * time.Millisecond
+}
+
 func newLogger(cfg config.Log, w io.Writer) *slog.Logger {
 	level := slog.LevelInfo
 	switch cfg.Level {
@@ -150,7 +161,7 @@ func newLogger(cfg config.Log, w io.Writer) *slog.Logger {
 //
 // Neither /healthz nor /slots is admitted, so both answer while the budget is
 // saturated (RESEARCH.md section 8).
-func newHandler(upstream *url.URL, table config.Table, logger *slog.Logger, pool *limiter.Pool, starts config.Starts) http.Handler {
+func newHandler(upstream *url.URL, table config.Table, logger *slog.Logger, pool *limiter.Pool, starts config.Starts, holdWarnAfter time.Duration) http.Handler {
 	proxied := proxy.New(proxy.Config{Upstream: upstream, Logger: logger})
 	weigher := gate.NewWeigher(table.Weight, logger)
 	bucket, err := limiter.New(starts.PerMinute, starts.Burst)
@@ -170,8 +181,9 @@ func newHandler(upstream *url.URL, table config.Table, logger *slog.Logger, pool
 		Admitter: admitter,
 		Budget:   pool,
 		Resolve:  weigher.Resolve,
+		HoldWarn: holdWarnAfter,
 	}))
 	// Never log headers: the Authorization value is a secret slotgate must not see.
-	mux.Handle("/v1/", gate.New(gate.Options{Proxy: proxied, Logger: logger, Admitter: admitter, Resolve: weigher.Resolve}))
+	mux.Handle("/v1/", gate.New(gate.Options{Proxy: proxied, Logger: logger, Admitter: admitter, Resolve: weigher.Resolve, HoldWarn: holdWarnAfter}))
 	return mux
 }

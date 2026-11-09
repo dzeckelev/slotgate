@@ -45,6 +45,25 @@ Each proxied model request emits one structured log line with `model`, `weight`,
 `text` or `json` and `log.level` sets the minimum level. Logs never contain the
 `Authorization` header value or request bodies.
 
+### Cancellation, leaks and the hold watchdog
+
+A client disconnect cancels both waits a request can be in: the queue wait for a slot,
+and the upstream request, whose context is derived through `http.Request.WithContext`
+from the client's. The provider therefore sees the cancellation and frees its own slot.
+The slotgate slot comes back as soon as the response body has been streamed or closed,
+on every exit path: a complete stream, a client disconnect mid-SSE, an upstream error, a
+truncated upstream stream, or a panic in the proxy path (answered `502`, and logged with
+its stack at `ERROR`). A request whose `Expect: 100-continue` offer was already answered
+gets that informational `100` and then the `502`: a 1xx does not commit the response.
+Nothing holds a slot after its request ends, so `/slots` is back to its expected value
+within a second of a disconnect.
+
+`hold_warn_ms` (default `900000`, i.e. 15 minutes) is the hold watchdog threshold. A
+request that still holds its slot after that long logs exactly one `WARN` line with
+`method`, `path`, `model`, `weight`, `held_ms` and `hold_warn_ms`. The watchdog only
+reports: it never releases capacity, because a slot released while its request still
+runs would over-subscribe the provider. `0` disables the warning.
+
 ## Configuration
 
 `--config PATH` selects a YAML file; otherwise `$SLOTGATE_CONFIG` is used.
