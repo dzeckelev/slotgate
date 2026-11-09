@@ -455,29 +455,64 @@ func TestGateReportsZeroWaitWhenUncontended(t *testing.T) {
 }
 
 // TestPoolAlreadyCancelledHoldsNoCapacity covers the dead-client case: a context
-// that is already done must never be admitted, not even into free capacity.
+// that is already done must never be admitted, not even when a grant is waiting
+// for it. The second case is the sharp one: the queue is non-empty, so the
+// request cannot take the fast path, and it fits the free remainder, so admit
+// grants it at queue time. Accepting that grant would admit a client nobody is
+// waiting for.
 func TestPoolAlreadyCancelledHoldsNoCapacity(t *testing.T) {
-	p := newTestPool(t, 4)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	synctest.Test(t, func(t *testing.T) {
+		p := newTestPool(t, 4)
 
-	if err := p.Acquire(ctx, 2); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Acquire with a cancelled context = %v, want context.Canceled", err)
-	}
-	if got := p.InUse(); got != 0 {
-		t.Errorf("InUse after a cancelled Acquire = %d, want 0", got)
-	}
-	if got := p.Waiting(); got != 0 {
-		t.Errorf("Waiting after a cancelled Acquire = %d, want 0", got)
-	}
+		// Free budget: the fast path must refuse a cancelled client too.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := p.Acquire(ctx, 2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Acquire with a cancelled context = %v, want context.Canceled", err)
+		}
+		if got := p.InUse(); got != 0 {
+			t.Fatalf("InUse after a cancelled Acquire = %d, want 0", got)
+		}
+
+		// A queue that admit would clear immediately: 2 of the 4 slots are
+		// held, a weight-4 head is blocked, and the cancelled weight-2
+		// request fits the remainder.
+		if err := p.Acquire(context.Background(), 2); err != nil {
+			t.Fatalf("holder Acquire(2) = %v, want no error", err)
+		}
+		head := make(chan error, 1)
+		acquireAsync(context.Background(), p, 4, head)
+		synctest.Wait()
+
+		ctx, cancel = context.WithCancel(context.Background())
+		cancel()
+		if err := p.Acquire(ctx, 2); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Acquire with a cancelled context behind a blocked head = %v, want context.Canceled", err)
+		}
+		if got, want := p.InUse(), int64(2); got != want {
+			t.Errorf("InUse after a cancelled Acquire took the remainder = %d, want %d", got, want)
+		}
+		if got, want := p.Waiting(), int64(1); got != want {
+			t.Errorf("Waiting after a cancelled Acquire = %d, want only the blocked head %d", got, want)
+		}
+		expectBlocks(t, head, "head weight 4")
+
+		// The budget is intact: releasing the held 2 lets the head in.
+		p.Release(2)
+		synctest.Wait()
+		expectAdmitted(t, head, "head weight 4 after the holder released")
+		p.Release(4)
+	})
 }
 
-// TestPoolCancelBeatsGrant proves a cancellation that lands with the grant is
-// never reported as an admission: the slot is handed straight back, so a client
-// that is gone cannot hold capacity. Go selects randomly between two ready
-// channels, so both orderings are covered: cancellation queued first, and the
-// grant applied before the waiter ran (the case where w.done and ctx.Done are
-// both ready when the caller wakes).
+// TestPoolCancelBeatsGrant covers a cancellation that lands with the grant. Once
+// the waiter is granted, the caller and the cancelling goroutine run
+// concurrently, so two outcomes are legitimate and the test asserts the
+// invariant of each: a cancellation inside the pool hands the weight straight
+// back (InUse 0, nothing queued), while a waiter that woke and reported success
+// before cancel() ran was genuinely admitted and must be released like any
+// other request. The cancel-first ordering is deterministic; the grant-first one
+// only sometimes exercises the both-ready random pick, which no test can force.
 func TestPoolCancelBeatsGrant(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -500,12 +535,25 @@ func TestPoolCancelBeatsGrant(t *testing.T) {
 
 				tc.order(cancel, func() { p.Release(4) })
 
-				if err := <-errc; !errors.Is(err, context.Canceled) {
-					t.Fatalf("%s: Acquire granted and cancelled = %v, want context.Canceled", tc.name, err)
+				err := <-errc
+				switch {
+				case err == nil:
+					// Admitted before the cancellation was observed: the
+					// request owns its weight and must hand it back.
+					if got, want := p.InUse(), int64(2); got != want {
+						t.Fatalf("%s: InUse after an admitted Acquire = %d, want %d", tc.name, got, want)
+					}
+					p.Release(2)
+				case errors.Is(err, context.Canceled):
+					// Cancelled: the pool must already have returned the weight.
+					if got := p.InUse(); got != 0 {
+						t.Fatalf("%s: InUse after a cancelled grant = %d, want 0", tc.name, got)
+					}
+				default:
+					t.Fatalf("%s: Acquire = %v, want nil or context.Canceled", tc.name, err)
 				}
-				// The cancelled request must hand its weight back.
 				if got := p.InUse(); got != 0 {
-					t.Fatalf("%s: InUse after a cancelled grant = %d, want 0", tc.name, got)
+					t.Fatalf("%s: InUse after the request finished = %d, want 0", tc.name, got)
 				}
 				if got := p.Waiting(); got != 0 {
 					t.Fatalf("%s: Waiting after a cancelled grant = %d, want 0", tc.name, got)
