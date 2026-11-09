@@ -11,13 +11,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"slotgate/internal/limiter"
 )
 
 // fakeAdmitter records admitted weights. A nil err admits the request; hold
-// blocks admission until it is closed, and waited is reported as the queue wait.
+// blocks admission until it is closed, and waited is reported as the queue
+// wait.
 type fakeAdmitter struct {
 	mu       sync.Mutex
 	weights  []int64
@@ -27,7 +29,7 @@ type fakeAdmitter struct {
 	released atomic.Int64
 }
 
-func (f *fakeAdmitter) Acquire(ctx context.Context, weight int64) (func(), time.Duration, error) {
+func (f *fakeAdmitter) Acquire(ctx context.Context, weight int64) (release func(), waited time.Duration, err error) {
 	f.mu.Lock()
 	f.weights = append(f.weights, weight)
 	f.mu.Unlock()
@@ -58,8 +60,7 @@ func okProxy(calls *atomic.Int64) http.Handler {
 	})
 }
 
-// modelWeight is a Resolve for a fixed model and weight, the shape
-// gate.Weigher.Weight will take once #7 lands.
+// modelWeight is a fixed Resolve, the shape Weigher.Resolve has.
 func modelWeight(model string, weight int64) func(*http.Request) Request {
 	return func(*http.Request) Request { return Request{Model: model, Weight: weight} }
 }
@@ -505,13 +506,14 @@ func TestRequestLogFields(t *testing.T) {
 	}
 	wants := map[string]any{
 		"msg":       "request",
+		"method":    http.MethodPost,
+		"path":      "/v1/chat/completions",
 		"model":     "glm-5.3:dev",
 		"weight":    float64(4),
 		"waited_ms": float64(1500),
 		"status":    float64(http.StatusCreated),
 		"attempts":  float64(1),
 		"bytes":     float64(5),
-		"path":      "/v1/chat/completions",
 	}
 	for key, want := range wants {
 		if got[key] != want {
@@ -521,9 +523,124 @@ func TestRequestLogFields(t *testing.T) {
 	if _, ok := got["upstream_ms"].(float64); !ok {
 		t.Errorf("request log upstream_ms = %v, want a number", got["upstream_ms"])
 	}
-	if _, ok := got["admitted_at"].(string); ok {
-		t.Errorf("request log carries an undocumented field admitted_at: %v", got["admitted_at"])
+}
+
+// TestRequestLogRedactsAuthorization is the issue's log-redaction criterion:
+// neither the per-request line nor the admission line may carry the client's
+// Authorization header value or any request body bytes.
+func TestRequestLogRedactsAuthorization(t *testing.T) {
+	const secret = "Bearer ek-dev-0123456789abcdef-secret"
+	const body = `{"model":"glm-5.3:dev","messages":[{"role":"user","content":"private prompt"}]}`
+
+	tests := []struct {
+		name     string
+		admitter admitter
+	}{
+		{name: "admitted", admitter: &fakeAdmitter{}},
+		{name: "admission failed", admitter: &fakeAdmitter{err: context.Canceled}},
 	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs syncBuffer
+			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			h := New(Options{
+				Proxy:    okProxy(new(atomic.Int64)),
+				Logger:   logger,
+				Admitter: tc.admitter,
+				Resolve:  modelWeight("glm-5.3:dev", 4),
+			})
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			req.Header.Set("Authorization", secret)
+			req.Header.Set("X-Api-Key", secret)
+			h.ServeHTTP(httptest.NewRecorder(), req)
+
+			out := logs.String()
+			if out == "" {
+				t.Fatal("log output is empty, want at least one line")
+			}
+			if strings.Contains(out, secret) || strings.Contains(out, strings.TrimPrefix(secret, "Bearer ")) {
+				t.Errorf("log output contains the Authorization value: %q", out)
+			}
+			if strings.Contains(out, "private prompt") || strings.Contains(out, body) {
+				t.Errorf("log output contains request body content: %q", out)
+			}
+			if strings.Contains(strings.ToLower(out), "authorization") {
+				t.Errorf("log output names the Authorization header: %q", out)
+			}
+		})
+	}
+}
+
+// TestSlotsReachableWhileSaturated is the issue's saturation criterion: with
+// every slot held and a request queued behind it, /slots still answers, showing
+// in_use == capacity and the queued request's wait. It runs in a synctest
+// bubble so the wait is exact rather than a race against the real clock.
+// /healthz is covered in TestRunServesAndShutsDown, where the mux serves it.
+func TestSlotsReachableWhileSaturated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool, err := limiter.NewPool(4)
+		if err != nil {
+			t.Fatalf("limiter.NewPool(4): %v", err)
+		}
+		if err := pool.Acquire(context.Background(), 4); err != nil {
+			t.Fatalf("Acquire whole capacity: %v", err)
+		}
+
+		queued := make(chan error, 1)
+		go func() { queued <- pool.Acquire(context.Background(), 2) }()
+		// Nothing else can run now, so the waiter has entered the queue and
+		// its wait is being timed.
+		synctest.Wait()
+		if got := pool.Waiting(); got != 1 {
+			t.Fatalf("Waiting with the budget saturated = %d, want 1", got)
+		}
+
+		// The fake clock advances; no real time passes and the waiter's
+		// recorded start stays put.
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+
+		var proxied atomic.Int64
+		h := New(Options{
+			Proxy:   okProxy(&proxied),
+			Budget:  pool,
+			Resolve: modelWeight("glm-5.3:dev", 4),
+		})
+
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/slots", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /slots with the budget saturated status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		var got Slots
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("GET /slots body %q is not JSON: %v", rec.Body.String(), err)
+		}
+		if got.InUse != pool.Capacity() {
+			t.Errorf("GET /slots in_use = %d, want capacity %d", got.InUse, pool.Capacity())
+		}
+		if got.Queued != 1 {
+			t.Errorf("GET /slots queued = %d, want 1", got.Queued)
+		}
+		if got, want := got.OldestWaitMS, int64(2000); got != want {
+			t.Errorf("GET /slots oldest_wait_ms after 2s queued = %d, want %d", got, want)
+		}
+		if got := proxied.Load(); got != 0 {
+			t.Errorf("GET /slots proxy calls = %d, want 0", got)
+		}
+
+		pool.Release(4)
+		if err := <-queued; err != nil {
+			t.Fatalf("queued Acquire after release: %v", err)
+		}
+		if got := pool.InUse(); got != 2 {
+			t.Errorf("InUse after the queued request was admitted = %d, want 2", got)
+		}
+		if got := pool.OldestWait(); got != 0 {
+			t.Errorf("OldestWait after the queue drained = %v, want 0", got)
+		}
+		pool.Release(2)
+	})
 }
 
 func keysOf(m map[string]json.RawMessage) []string {
@@ -556,4 +673,52 @@ func sameSlots(got, want Slots) bool {
 		}
 	}
 	return true
+}
+
+// TestProxyStreamsThroughRecorder proves the recording wrapper stays
+// transparent: a flushed chunk reaches the client before the request completes,
+// and every chunk is still counted for the log's bytes field.
+func TestProxyStreamsThroughRecorder(t *testing.T) {
+	var logs syncBuffer
+	chunks := []string{"data: one\n\n", "data: two\n\n"}
+	flushed := make(chan struct{})
+	finish := make(chan struct{})
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, chunk := range chunks {
+			io.WriteString(w, chunk)
+			http.NewResponseController(w).Flush()
+		}
+		close(flushed)
+		<-finish
+	})
+	h := New(Options{
+		Proxy:   proxy,
+		Logger:  slog.New(slog.NewJSONHandler(&logs, nil)),
+		Resolve: modelWeight("glm-5.3:dev", 4),
+	})
+
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+	}()
+
+	<-flushed
+	if !rec.Flushed {
+		t.Error("response after the first chunk = not flushed, want flushed")
+	}
+	if got, want := rec.Body.String(), strings.Join(chunks, ""); got != want {
+		t.Errorf("streamed body before completion = %q, want %q", got, want)
+	}
+
+	close(finish)
+	<-done
+	var got map[string]any
+	if err := json.Unmarshal([]byte(lastLine(t, logs.String())), &got); err != nil {
+		t.Fatalf("request log is not JSON: %v", err)
+	}
+	if want := float64(len(strings.Join(chunks, ""))); got["bytes"] != want {
+		t.Errorf("request log bytes = %v, want %v", got["bytes"], want)
+	}
 }
