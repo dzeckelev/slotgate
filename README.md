@@ -8,8 +8,8 @@ Contributors: read [AGENTS.md](AGENTS.md) and the repository conventions in
 
 Status: **scaffold only.** The listener, config loader, graceful shutdown, the
 pass-through streaming proxy, the request-start token bucket (`internal/limiter`) and
-the process-wide weighted slot pool with its `/slots` report exist; retries and
-model-weight lookup do not yet.
+the process-wide weighted semaphore (`limiter.Pool`) with its `/slots` report exist;
+retries and model-weight lookup do not yet.
 
 ## Build and run
 
