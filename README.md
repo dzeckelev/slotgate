@@ -84,6 +84,11 @@ before naming a model is forwarded with weight 0, and that downgrade is logged a
 `model` field, and a non-JSON or empty body, are forwarded with weight 0 too: slotgate
 never rejects a body it does not understand, and per-request detail is `DEBUG`.
 
+The peek has a memory cost, paid only while a request is queued: up to the 32 MiB
+bound of the prefix is held in memory for replay, and each doubling step transiently
+allocates the next step's buffer before the previous one can be released. Bodies whose
+model sits near the front, as clients normally send it, read only one small step.
+
 Because the weight comes from the body, a request is peeked before it is queued, and
 the ordering is deliberate: an `Expect: 100-continue` offer is accepted first, so the
 client uploads once, the peek that follows is bounded, and the unread remainder stays

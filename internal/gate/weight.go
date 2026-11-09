@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync/atomic"
 )
 
@@ -22,8 +23,9 @@ import (
 // wherever it sits in that window.
 const MaxPeekDefault = 32 << 20
 
-// chunk is the first read size. Later reads double, so a body whose model is
-// late costs O(log n) rescans rather than one full re-parse per chunk.
+// chunk is the first read size. Each step is read to completion and then
+// doubled, so a body whose model is late costs one scan per size step, O(log n)
+// scans in all, rather than one scan per underlying Read.
 const chunk = 8 << 10
 
 // ErrCapped reports that the model was not found within Weigher.MaxPeek bytes.
@@ -55,6 +57,10 @@ type Weigher struct {
 	// downgrade is rare but consequential, so it must not be DEBUG-only and
 	// must not log once per request either.
 	capped atomic.Int64
+
+	// scans counts prefix scans, so the rescan bound is testable directly
+	// instead of inferred from allocation counts.
+	scans atomic.Int64
 }
 
 // NewWeigher returns a Weigher that sizes requests through lookup.
@@ -142,18 +148,32 @@ func (w *Weigher) log(r *http.Request, level slog.Level, msg string, err error) 
 func (w *Weigher) peekModel(r *http.Request) (string, error) {
 	limit := w.limit()
 	head := make([]byte, 0, min(limit, chunk))
-	buf := make([]byte, min(limit, chunk))
+	// The search runs only when its answer can have changed: once a whole step
+	// is read, and once more at EOF. A short Read from a trickling or chunked
+	// client does not trigger a rescan, so the cost stays one scan per doubled
+	// step rather than one scan per Read.
+	step := min(limit, chunk)
 	for {
-		if len(buf) > limit-len(head) {
-			buf = buf[:limit-len(head)]
-		}
-		if len(buf) == 0 {
-			w.restore(r, head)
-			return "", ErrCapped
-		}
-		n, err := r.Body.Read(buf)
-		head = append(head, buf[:n]...)
+		// ReadFull completes the step, so a short underlying Read cannot
+		// accumulate rescan work. It returns io.EOF only when nothing more is
+		// coming, which is the other point where a rescan can settle.
+		start := len(head)
+		target := min(len(head)+step, limit)
+		head = slices.Grow(head, target-len(head))[:target]
+		n, err := readUpto(r.Body, head[start:target])
+		head = head[:start+n]
 
+		switch {
+		case err == nil:
+			// A full step: the answer may now differ from the last scan.
+		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+			// The body ended: this scan sees the complete prefix.
+		default:
+			w.restore(r, head)
+			return "", errors.Join(errPeek, err)
+		}
+
+		w.scans.Add(1)
 		model, done := scanModel(head)
 		if done {
 			w.restore(r, head)
@@ -161,19 +181,38 @@ func (w *Weigher) peekModel(r *http.Request) (string, error) {
 		}
 		if err != nil {
 			w.restore(r, head)
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				// The body ended inside the JSON document, so it never named a
-				// usable model: forward it and do not queue.
-				return "", nil
-			}
-			return "", errors.Join(errPeek, err)
+			// The body ended inside the JSON document, so it never named a
+			// usable model: forward it and do not queue.
+			return "", nil
 		}
-		if len(head) == len(buf) && len(buf) < limit {
-			// Double the read size so a late model costs O(log n) rescans.
-			buf = make([]byte, min(2*len(buf), limit))
+		if len(head) >= limit {
+			w.restore(r, head)
+			return "", ErrCapped
 		}
+		step = min(2*step, limit)
 	}
 }
+
+// readUpto fills buf completely, like io.ReadFull, but treats a body that
+// returns (0, nil) — which io.ReadFull waits on forever — as a failure. A
+// request body must make progress or end.
+func readUpto(src io.Reader, buf []byte) (int, error) {
+	n := 0
+	for n < len(buf) {
+		read, err := src.Read(buf[n:])
+		n += read
+		if read == 0 && err == nil {
+			return n, errors.Join(errPeek, errNoProgress)
+		}
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// errNoProgress reports a body read that returned no bytes and no error.
+var errNoProgress = errors.New("body read made no progress")
 
 // restore puts head back in front of rest so the body reads exactly as it did
 // before the peek, and keeps the original Close.

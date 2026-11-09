@@ -1,10 +1,13 @@
 package gate
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,10 +15,31 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"slotgate/internal/config"
 	"slotgate/internal/proxy"
 )
+
+// mismatch describes the first byte where got and want differ, so a failure
+// points at an offset instead of only at two lengths.
+func mismatch(got, want []byte) string {
+	n := min(len(got), len(want))
+	for i := 0; i < n; i++ {
+		if got[i] != want[i] {
+			return fmt.Sprintf("first difference at byte %d: got %q, want %q", i, span(got, i), span(want, i))
+		}
+	}
+	return fmt.Sprintf("lengths differ: got %d bytes, want %d; common prefix %q", len(got), len(want), span(want, n))
+}
+
+// span renders a short window of data around offset i, quoted so invisible
+// bytes stay visible.
+func span(data []byte, i int) string {
+	start := max(0, i-8)
+	end := min(len(data), i+8)
+	return string(data[start:end])
+}
 
 // resolvedTable is the production weight table from the documented defaults,
 // so the tests exercise the lookup from #2 rather than a stand-in.
@@ -180,7 +204,7 @@ func TestWeight(t *testing.T) {
 				t.Fatalf("read restored body: %v", err)
 			}
 			if !bytes.Equal(forwarded, []byte(tc.body)) {
-				t.Errorf("restored body = %d bytes, want the received %d bytes", len(forwarded), len(tc.body))
+				t.Errorf("restored body and received body differ: %s", mismatch(forwarded, []byte(tc.body)))
 			}
 		})
 	}
@@ -212,33 +236,6 @@ func TestWeightWarnsOncePerThousandOnPeekBound(t *testing.T) {
 	}
 }
 
-// Test100ContinueAnsweredBeforePeek pins the ordering: the client is told to
-// upload before the weigher reads, so the upload is a promised, bounded cost
-// instead of an implicit side effect of the first Read.
-func Test100ContinueAnsweredBeforePeek(t *testing.T) {
-	var peeked atomic.Bool
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.3:dev"}`))
-	req.Header.Set("Expect", "100-continue")
-	rec := httptest.NewRecorder()
-
-	h := New(Options{
-		Proxy:    okProxy(new(atomic.Int64)),
-		Admitter: &fakeAdmitter{},
-		Weight: func(*http.Request) int64 {
-			// The informational response must already be on the wire.
-			if got := rec.Code; got != http.StatusContinue {
-				t.Errorf("recorder code at peek = %d, want %d", got, http.StatusContinue)
-			}
-			peeked.Store(true)
-			return 4
-		},
-	})
-	h.ServeHTTP(rec, req)
-	if !peeked.Load() {
-		t.Fatal("weigh was never called")
-	}
-}
-
 // TestAbortClosesConnection covers the other half of the ordering contract: a
 // body that was peeked but not forwarded cannot leave a clean request boundary,
 // so the abort response asks for the connection to be closed.
@@ -256,6 +253,181 @@ func TestAbortClosesConnection(t *testing.T) {
 	}
 }
 
+// trickleReader returns one byte per Read, like a slow client or a body
+// delivered in sub-chunk upload segments.
+type trickleReader struct{ data []byte }
+
+func (t *trickleReader) Read(p []byte) (int, error) {
+	if len(t.data) == 0 {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = t.data[0]
+	t.data = t.data[1:]
+	return 1, nil
+}
+
+// TestWeightTricklingBodyIsNotRescannedPerRead pins the rescan bound: a body
+// delivered one byte per Read must not re-tokenize the accumulated prefix on
+// every Read, which would be quadratic in the payload size. One scan per
+// doubled step keeps the scan count logarithmic in the payload size.
+func TestWeightTricklingBodyIsNotRescannedPerRead(t *testing.T) {
+	table := resolvedTable(t)
+	body := `{"messages":[{"role":"user","content":"` + strings.Repeat("h", 32<<10) + `"}],"model":"glm-5.3:dev"}`
+	w := NewWeigher(table.Weight, nil)
+
+	var got int64
+	allocs := testing.AllocsPerRun(3, func() {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", &trickleReader{data: []byte(body)})
+		got = w.Weight(req)
+	})
+	if got != 4 {
+		t.Fatalf("Weight(trickled body with a late model) = %d, want 4", got)
+	}
+	// The body is ~32 KiB read one byte at a time, so a scan per Read would
+	// cost tens of thousands of allocations; one scan per doubled step costs a
+	// few dozen. The bound is well below the read count of the body.
+	if allocs > 1000 {
+		t.Errorf("Weight(trickled %d-byte body) allocations = %.0f, want a bounded count (one scan per step, not per Read)", len(body), allocs)
+	}
+}
+
+// TestScanCountIsLogarithmic is the direct form of the same invariant: the
+// number of scanModel calls grows with log2 of the body size, not with the
+// number of reads. It uses the scanner counter from a test-only seam.
+func TestScanCountIsLogarithmic(t *testing.T) {
+	table := resolvedTable(t)
+	for _, size := range []int{4 << 10, 16 << 10, 64 << 10} {
+		body := `{"messages":[{"role":"user","content":"` + strings.Repeat("h", size) + `"}],"model":"glm-5.3:dev"}`
+		w := NewWeigher(table.Weight, nil)
+		scans := &w.scans
+		scans.Store(0)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", &trickleReader{data: []byte(body)})
+		if got := w.Weight(req); got != 4 {
+			t.Fatalf("Weight(%d-byte trickled body) = %d, want 4", len(body), got)
+		}
+		// One scan per doubled step from 8 KiB: about log2(size/8KiB)+2.
+		if got := scans.Load(); got > 8 {
+			t.Errorf("scans(%d-byte body read one byte per Read) = %d, want a logarithmic count (at most 8)", len(body), got)
+		}
+	}
+}
+
+// TestContinueHandshakeOnWire drives a raw client so the informational response
+// is observed on the wire, not on a ResponseRecorder. The client withholds the
+// body until it has read a 100, then uploads once; the test counts every 1xx
+// and fails if the handshake double-sends, which is what would happen if the
+// explicit WriteHeader(100) were removed and net/http's automatic continue
+// fired as well. It also asserts the body still reaches the proxy intact.
+func TestContinueHandshakeOnWire(t *testing.T) {
+	forwarded := make(chan []byte, 1)
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read body", http.StatusInternalServerError)
+			return
+		}
+		forwarded <- body
+		w.WriteHeader(http.StatusOK)
+	})
+	weigher := NewWeigher(resolvedTable(t).Weight, nil)
+	h := New(Options{Proxy: proxy, Admitter: &fakeAdmitter{}, Weight: weigher.Weight})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial %s: %v", srv.Listener.Addr(), err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	body := `{"model":"glm-5.3:dev","messages":[]}`
+	req := &http.Request{Method: http.MethodPost}
+	if _, err := fmt.Fprintf(conn, "POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\n"+
+		"Content-Type: application/json\r\nContent-Length: %d\r\nExpect: 100-continue\r\n\r\n",
+		srv.Listener.Addr().String(), len(body)); err != nil {
+		t.Fatalf("write request headers: %v", err)
+	}
+
+	br := bufio.NewReader(conn)
+	informational := 0
+	// The body is intentionally not sent yet: the server must answer the
+	// continue offer before its peek can make progress.
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		t.Fatalf("read informational response: %v", err)
+	}
+	if resp.StatusCode != http.StatusContinue {
+		t.Fatalf("first response status = %d, want %d", resp.StatusCode, http.StatusContinue)
+	}
+	informational++
+
+	if _, err := io.WriteString(conn, body); err != nil {
+		t.Fatalf("write body: %v", err)
+	}
+	for {
+		resp, err = http.ReadResponse(br, req)
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		if resp.StatusCode/100 == 1 {
+			informational++
+			resp.Body.Close()
+			continue
+		}
+		break
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("final status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	resp.Body.Close()
+	if informational != 1 {
+		t.Errorf("informational responses = %d, want exactly 1 (a double 100 would mean both the explicit and the automatic continue fired)", informational)
+	}
+	select {
+	case got := <-forwarded:
+		if string(got) != body {
+			t.Errorf("forwarded body = %q, want %q", got, body)
+		}
+	default:
+		t.Fatal("proxy received no body")
+	}
+}
+
+// TestNilAdmitterDoesNotReadBody pins that the weigher is not consulted when
+// nothing can queue the request: with no admitter the body must stay unread, so
+// a configured Weight cannot cost a peek on the pass-through path.
+func TestNilAdmitterDoesNotReadBody(t *testing.T) {
+	body := strings.NewReader(`{"model":"glm-5.3:dev"}`)
+	read := false
+	h := New(Options{
+		Proxy: okProxy(new(atomic.Int64)),
+		Weight: func(r *http.Request) int64 {
+			read = true
+			if _, err := io.ReadAll(r.Body); err != nil {
+				t.Errorf("read body: %v", err)
+			}
+			return 4
+		},
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", body))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if read {
+		t.Error("Weight was called with a nil admitter, want the body left unread")
+	}
+}
+
+// TestWeightLogsMissingModelAtDebug tests the debug log for a body that is
+// valid JSON but names no model.
 func TestWeightLogsMissingModelAtDebug(t *testing.T) {
 	var logged bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -363,7 +535,7 @@ func TestForwardedBodyIsIdentical(t *testing.T) {
 			select {
 			case got := <-played:
 				if !bytes.Equal(got, []byte(tc.body)) {
-					t.Errorf("forwarded body = %d bytes, want the received %d bytes", len(got), len(tc.body))
+					t.Errorf("forwarded body and received body differ: %s", mismatch(got, []byte(tc.body)))
 				}
 			default:
 				t.Fatal("upstream received no body")
