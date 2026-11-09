@@ -391,7 +391,7 @@ type fakeSlots struct {
 	inUse int64
 }
 
-func (f *fakeSlots) Acquire(ctx context.Context, weight int64) error {
+func (f *fakeSlots) AcquireWith(ctx context.Context, weight int64, _ Priority) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -437,7 +437,7 @@ func TestGateWaitsForTokenWithoutHoldingCapacity(t *testing.T) {
 
 		acquired := make(chan func(), 1)
 		go func() {
-			release, _, err := gate.Acquire(ctx, 10) // the whole capacity
+			release, _, err := gate.Acquire(ctx, 10, PriorityPrimary) // the whole capacity
 			if err != nil {
 				t.Errorf("Acquire: %v", err)
 				acquired <- nil
@@ -487,7 +487,7 @@ func TestGateCancelledWaitHoldsNoCapacity(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		errc := make(chan error, 1)
 		go func() {
-			_, _, err := gate.Acquire(ctx, 4)
+			_, _, err := gate.Acquire(ctx, 4, PriorityPrimary)
 			errc <- err
 		}()
 
@@ -506,7 +506,7 @@ func TestGateSlotAcquireErrorIsWrapped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newTestBucket(t)
 		gate := NewGate(b, &fakeSlots{capacity: 1}) // a 4-weight request cannot fit
-		release, _, err := gate.Acquire(context.Background(), 4)
+		release, _, err := gate.Acquire(context.Background(), 4, PriorityPrimary)
 		if err == nil {
 			release()
 			t.Fatal("Acquire with weight above capacity = nil error, want error")

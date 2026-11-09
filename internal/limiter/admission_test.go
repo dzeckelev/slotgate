@@ -418,7 +418,7 @@ func TestGateReportsQueueWait(t *testing.T) {
 		// The start bucket has tokens, so the only wait is for the slot.
 		waited := make(chan time.Duration, 1)
 		go func() {
-			release, got, err := gate.Acquire(ctx, 2)
+			release, got, err := gate.Acquire(ctx, 2, PriorityPrimary)
 			if err != nil {
 				t.Errorf("Gate.Acquire = %v, want admitted", err)
 				waited <- -1
@@ -443,7 +443,7 @@ func TestGateReportsQueueWait(t *testing.T) {
 func TestGateReportsZeroWaitWhenUncontended(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		gate := NewGate(newTestBucket(t), newTestPool(t, 4))
-		release, waited, err := gate.Acquire(context.Background(), 2)
+		release, waited, err := gate.Acquire(context.Background(), 2, PriorityPrimary)
 		if err != nil {
 			t.Fatalf("Gate.Acquire = %v, want admitted", err)
 		}

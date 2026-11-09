@@ -8,7 +8,10 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"sync/atomic"
+
+	"slotgate/internal/limiter"
 )
 
 // MaxPeekDefault is the backstop bound on how much of a request body the
@@ -69,9 +72,9 @@ func NewWeigher(lookup func(model string) int64, logger *slog.Logger) *Weigher {
 }
 
 // Resolve implements the Options.Resolve contract: it reports the model named
-// in the body and its scaled weight. GETs and HEADs resolve to weight 0 and
-// their bodies are not touched, so /v1/models and other reads always bypass
-// admission.
+// in the body, its scaled weight and its admission priority. GETs and HEADs
+// resolve to weight 0 and their bodies are not touched, so /v1/models and other
+// reads always bypass admission.
 func (w *Weigher) Resolve(r *http.Request) Request {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
@@ -95,7 +98,46 @@ func (w *Weigher) Resolve(r *http.Request) Request {
 		w.log(r, slog.LevelDebug, "no model in body, not queueing", nil)
 		return Request{}
 	}
-	return Request{Model: model, Weight: w.Lookup(model)}
+	return Request{Model: model, Weight: w.Lookup(model), Priority: priorityOf(r)}
+}
+
+// KindHeaderName is the optional request-kind header (RESEARCH.md section
+// 5.6). slotgate reads it only to choose an admission priority; the pass-through
+// proxy forwards it upstream unchanged like every other non-hop-by-hop header,
+// because slotgate never rewrites a request. The provider ignores headers it
+// does not know.
+const KindHeaderName = "X-Slotgate-Kind"
+
+// Request kind values KindHeaderName accepts. Any other value, and an absent
+// header, is primary: an unknown kind must behave as the default and is never
+// an error, because the header is optional and client-supplied.
+const (
+	KindPrimary    = "primary"
+	KindTitle      = "title"
+	KindCompaction = "compaction"
+	KindGenerate   = "generate"
+)
+
+// priorityOf maps the optional request-kind header to an admission priority.
+// Title generation and compaction are background work; primary, generate and
+// every unknown value are foreground, which is the pre-header behaviour.
+func priorityOf(r *http.Request) limiter.Priority {
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get(KindHeaderName))) {
+	case KindTitle, KindCompaction:
+		return limiter.PriorityBackground
+	default:
+		return limiter.PriorityPrimary
+	}
+}
+
+// priorityName is the admission priority as the per-request log line reports
+// it. It is derived from the priority, never from the raw header value, so an
+// unrecognized kind is logged as the treatment it actually received.
+func priorityName(p limiter.Priority) string {
+	if p == limiter.PriorityBackground {
+		return "background"
+	}
+	return "primary"
 }
 
 // limit is the effective peek bound, always positive so a bad setting cannot

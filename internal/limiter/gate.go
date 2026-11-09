@@ -18,7 +18,7 @@ type Gate struct {
 // weightedSlots is the slice of the weighted slot budget the gate needs. The
 // consumer declares it, so the pool package exports no interface.
 type weightedSlots interface {
-	Acquire(ctx context.Context, weight int64) error
+	AcquireWith(ctx context.Context, weight int64, priority Priority) error
 	Release(weight int64)
 }
 
@@ -27,9 +27,13 @@ func NewGate(b *Bucket, slots weightedSlots) *Gate {
 	return &Gate{bucket: b, slots: slots}
 }
 
-// Acquire takes a start token and then weight slots. The returned release hands
-// the slots back and must be called exactly once, typically with defer, after
-// the response body has been consumed or closed.
+// Acquire takes a start token and then weight slots at priority. The returned
+// release hands the slots back and must be called exactly once, typically with
+// defer, after the response body has been consumed or closed.
+//
+// priority is the request kind's admission priority; PriorityPrimary is the
+// default and reproduces the pre-priority behaviour exactly (RESEARCH.md
+// section 5.6).
 //
 // waited is how long the request was queued for its slot, which is the waited_ms
 // field of the per-request log line (RESEARCH.md sections 5.3 and 8). The wait
@@ -37,12 +41,12 @@ func NewGate(b *Bucket, slots weightedSlots) *Gate {
 // not the start budget.
 //
 // Cancelling ctx aborts either wait with no capacity held.
-func (g *Gate) Acquire(ctx context.Context, weight int64) (release func(), waited time.Duration, err error) {
+func (g *Gate) Acquire(ctx context.Context, weight int64, priority Priority) (release func(), waited time.Duration, err error) {
 	if err := g.bucket.Wait(ctx); err != nil {
 		return nil, 0, fmt.Errorf("wait for start token: %w", err)
 	}
 	start := time.Now()
-	if err := g.slots.Acquire(ctx, weight); err != nil {
+	if err := g.slots.AcquireWith(ctx, weight, priority); err != nil {
 		return nil, 0, fmt.Errorf("acquire %d slot: %w", weight, err)
 	}
 	waited = time.Since(start)

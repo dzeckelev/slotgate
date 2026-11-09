@@ -21,17 +21,19 @@ import (
 // blocks admission until it is closed, and waited is reported as the queue
 // wait.
 type fakeAdmitter struct {
-	mu       sync.Mutex
-	weights  []int64
-	err      error
-	hold     chan struct{}
-	waited   time.Duration
-	released atomic.Int64
+	mu         sync.Mutex
+	weights    []int64
+	priorities []limiter.Priority
+	err        error
+	hold       chan struct{}
+	waited     time.Duration
+	released   atomic.Int64
 }
 
-func (f *fakeAdmitter) Acquire(ctx context.Context, weight int64) (release func(), waited time.Duration, err error) {
+func (f *fakeAdmitter) Acquire(ctx context.Context, weight int64, priority limiter.Priority) (release func(), waited time.Duration, err error) {
 	f.mu.Lock()
 	f.weights = append(f.weights, weight)
+	f.priorities = append(f.priorities, priority)
 	f.mu.Unlock()
 	if f.err != nil {
 		return nil, 0, f.err
@@ -50,6 +52,13 @@ func (f *fakeAdmitter) admitted() []int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]int64(nil), f.weights...)
+}
+
+// admittedPriorities is the priority each admitted request carried, in order.
+func (f *fakeAdmitter) admittedPriorities() []limiter.Priority {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]limiter.Priority(nil), f.priorities...)
 }
 
 // okProxy answers 200 and counts calls.
@@ -288,7 +297,7 @@ type recordingSlots struct {
 	releases []int64
 }
 
-func (r *recordingSlots) Acquire(ctx context.Context, weight int64) error {
+func (r *recordingSlots) AcquireWith(ctx context.Context, weight int64, _ limiter.Priority) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.got = append(r.got, weight)
@@ -510,6 +519,7 @@ func TestRequestLogFields(t *testing.T) {
 		"path":      "/v1/chat/completions",
 		"model":     "glm-5.3:dev",
 		"weight":    float64(4),
+		"kind":      "primary",
 		"waited_ms": float64(1500),
 		"status":    float64(http.StatusCreated),
 		"attempts":  float64(1),
