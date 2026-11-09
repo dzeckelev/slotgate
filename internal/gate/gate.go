@@ -112,8 +112,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // admit returns the release for the caller to defer. It reports false when it
 // has already answered the client.
 func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (release func(), ok bool) {
+	// Resolve the weight only when it can be used: a nil admitter queues
+	// nothing, and the weigher reads the request body to find the model.
+	if h.admitter == nil {
+		return func() {}, true
+	}
 	weight := h.weight(r)
-	if h.admitter == nil || weight <= 0 {
+	if weight <= 0 {
 		return func() {}, true
 	}
 	release, waited, err := h.admitter.Acquire(r.Context(), weight)

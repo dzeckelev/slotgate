@@ -9,8 +9,8 @@ Contributors: read [AGENTS.md](AGENTS.md) and the repository conventions in
 Status: **scaffold only.** The listener, config loader, graceful shutdown, the
 pass-through streaming proxy, the request-start token bucket (`internal/limiter`) and
 the process-wide weighted slot budget (`limiter.Pool`) with its `/slots` report exist,
-including out-of-order admission and the starvation guard; retries and model-weight
-lookup do not yet.
+including out-of-order admission, the starvation guard and model-weight extraction from
+the request body; retries do not yet.
 
 ## Build and run
 
@@ -22,9 +22,10 @@ curl -s http://127.0.0.1:8790/healthz   # ok
 
 The proxy forwards `/v1/*` to the configured upstream unchanged: method, path, query
 string, headers (minus hop-by-hop ones) and body, with SSE responses flushed as they
-arrive instead of buffered. `/healthz` answers `ok` locally, and `GET /slots` reports
-the weighted budget (`capacity`, `in_use`, `queued`, `oldest_queued_ms`) without
-consuming a slot.
+arrive instead of buffered. Admission holds the model's weight from the resolved
+table until the response stream ends. `/healthz` answers `ok` locally, and `GET /slots`
+reports the weighted budget (`capacity`, `in_use`, `queued`, `oldest_queued_ms`)
+without consuming a slot.
 
 ## Configuration
 
@@ -69,6 +70,17 @@ Admission is event-driven: waiters block on a channel and only an acquire or a r
 re-runs admission, so there is no polling loop and no deadline timer. Each admitted
 request logs `waited_ms`, the time it queued for capacity, and `/slots` reports the head
 of the queue's wait as `oldest_queued_ms`.
+
+### Model extraction
+
+The weight is looked up by the top-level `model` field of the request's JSON body,
+and a model missing from the table uses `default_weight`. slotgate reads at most
+the first 64 KiB of a POST body to find that field, then replays the read bytes
+ahead of the untouched remainder, so the body forwarded upstream is byte-identical
+to the one received. A body above that cap whose model was not in the prefix, a body
+with no `model` field, and a non-JSON or empty body are all forwarded with weight 0:
+slotgate never rejects a body it does not understand. GETs, including `/v1/models`,
+bypass the limiter.
 
 Env overrides (applied after the file):
 

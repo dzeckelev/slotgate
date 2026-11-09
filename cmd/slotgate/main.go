@@ -78,7 +78,7 @@ func run(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	handler := newHandler(upstream, logger, pool, cfg.Starts)
+	handler := newHandler(upstream, table, logger, pool, cfg.Starts)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -145,10 +145,11 @@ func newLogger(cfg config.Log, w io.Writer) *slog.Logger {
 // admission gate and the pass-through proxy. Admission chains the limits in
 // RESEARCH.md section 5.4 order, a start token then the weighted slot; the gate
 // defers the release until the response body has been streamed or closed
-// (section 5.1). #7 supplies the model-to-weight function, so weight stays 0
-// (unlimited) until then.
-func newHandler(upstream *url.URL, logger *slog.Logger, pool *limiter.Pool, starts config.Starts) http.Handler {
+// (section 5.1). The request weight comes from the model in the body against
+// the resolved table (#7).
+func newHandler(upstream *url.URL, table config.Table, logger *slog.Logger, pool *limiter.Pool, starts config.Starts) http.Handler {
 	proxied := proxy.New(proxy.Config{Upstream: upstream, Logger: logger})
+	weigher := gate.NewWeigher(table.Weight, logger)
 	bucket, err := limiter.New(starts.PerMinute, starts.Burst)
 	if err != nil {
 		// Config validation rejects these values; fail loudly at startup.
@@ -174,6 +175,6 @@ func newHandler(upstream *url.URL, logger *slog.Logger, pool *limiter.Pool, star
 		},
 	}))
 	// Never log headers: the Authorization value is a secret slotgate must not see.
-	mux.Handle("/v1/", gate.New(gate.Options{Proxy: proxied, Logger: logger, Admitter: admitter}))
+	mux.Handle("/v1/", gate.New(gate.Options{Proxy: proxied, Logger: logger, Admitter: admitter, Weight: weigher.Weight}))
 	return mux
 }
