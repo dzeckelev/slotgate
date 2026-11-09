@@ -6,9 +6,9 @@ Local weighted-concurrency gate in front of an OpenAI-compatible provider
 Contributors: read [AGENTS.md](AGENTS.md) and the repository conventions in
 [docs/go-style.md](docs/go-style.md) before changing code.
 
-Status: **scaffold only.** The listener, config loader, graceful shutdown and the
-request-start token bucket (`internal/limiter`) exist; proxying, weighted semaphore,
-retries and `/slots` do not yet.
+Status: **scaffold only.** The listener, config loader, graceful shutdown, the
+pass-through streaming proxy and the request-start token bucket (`internal/limiter`)
+exist; the weighted semaphore, retries, `/slots` and model-weight lookup do not yet.
 
 ## Build and run
 
@@ -18,8 +18,9 @@ go run ./cmd/slotgate --config slotgate.example.yaml
 curl -s http://127.0.0.1:8790/healthz   # ok
 ```
 
-The placeholder handler answers `/healthz` with `ok` and every other path with
-`501 Not Implemented`.
+The proxy forwards `/v1/*` to the configured upstream unchanged: method, path, query
+string, headers (minus hop-by-hop ones) and body, with SSE responses flushed as they
+arrive instead of buffered. `/healthz` answers `ok` locally.
 
 ## Configuration
 
