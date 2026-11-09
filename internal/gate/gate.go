@@ -77,7 +77,14 @@ func New(opt Options) *Handler {
 
 // ServeHTTP implements http.Handler.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet && r.URL.Path == "/slots" && h.slots != nil {
+	// /slots is local state: every method is answered here so a non-GET can
+	// never fall through to the proxy and reach the provider.
+	if r.URL.Path == "/slots" && h.slots != nil {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		h.report(w)
 		return
 	}
