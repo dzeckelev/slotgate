@@ -237,13 +237,24 @@ or the response.
 Foreground requests queue exactly as before: FIFO with out-of-order admission into
 the free remainder and the starvation guard. Background requests are admitted only
 when no foreground request is waiting, so title generation and compaction cannot
-delay an agent turn. The starvation guard still applies to them: a background
-request that has waited `admission.starvation_ms` (default 30 s) is admitted as soon
-as its weight fits, so mixed traffic cannot starve it.
+delay an agent turn.
+
+The starvation guard is what bounds a background wait, and it only promotes the head
+of the queue:
+
+- a background request that is the head of the queue and has waited
+  `admission.starvation_ms` (default 30 s) is admitted as soon as its weight fits;
+- a background request queued behind foreground requests keeps waiting while any
+  foreground request is queued, even past `starvation_ms` and even when its weight
+  would fit the free remainder. Its wait is bounded only by those foreground requests
+  clearing, which is the same shape as the guard's existing limit: an overdue head
+  that does not fit also holds everything behind it.
 
 An absent or unknown value behaves as `primary`, and the header is forwarded
 upstream unchanged like every other non-hop-by-hop header. OpenCode does not send it
-today, so nothing changes for a client that ignores this section.
+today, so nothing changes for a client that ignores this section. Mixed traffic can
+therefore leave capacity idle where a background request would have fitted and a
+foreground request ahead of it did not; that is the intended foreground-first order.
 
 ### Serialised subagents are intended
 

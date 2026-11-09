@@ -2,6 +2,7 @@ package limiter
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -149,6 +150,106 @@ func TestPoolBackgroundNotStarvedPastDeadline(t *testing.T) {
 		expectAdmitted(t, background, "overdue background head once capacity was free")
 		expectAdmitted(t, primary, "primary admitted after the overdue background head")
 		p.Release(2)
+		p.Release(2)
+	})
+}
+
+// TestPoolCancelledPrimaryReleasesBackgroundWait is the cancellation corner
+// priority makes reachable: dropping a queued primary relaxes the queue for a
+// background waiter behind it whose weight already fits. The background waiter
+// must be admitted by the cancellation itself, not by a later Release.
+func TestPoolCancelledPrimaryReleasesBackgroundWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const capacity = 4
+		p := newTestPool(t, capacity)
+		// Hold half the budget: a weight-4 primary cannot fit, while a
+		// weight-2 background request would fit the free remainder.
+		if err := p.Acquire(context.Background(), 2); err != nil {
+			t.Fatalf("holding Acquire(2) = %v, want no error", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		primary := make(chan error, 1)
+		acquireAsync(ctx, p, 4, primary)
+		synctest.Wait()
+		expectBlocks(t, primary, "primary weight 4 with 2 held")
+
+		// The background request fits the free 2 but is passed over while a
+		// primary waits.
+		background := make(chan error, 1)
+		acquireAsyncWith(context.Background(), p, 2, PriorityBackground, background)
+		synctest.Wait()
+		expectBlocks(t, background, "background weight 2 behind a queued primary")
+
+		// Cancelling the queued primary removes the only reason the
+		// background request was passed over, so the cancellation itself
+		// admits it. No Release follows before the assertion.
+		cancel()
+		if err := <-primary; !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled primary Acquire = %v, want context.Canceled", err)
+		}
+		if err := <-background; err != nil {
+			t.Fatalf("background Acquire after the primary cancelled = %v, want admitted", err)
+		}
+		if got, want := p.InUse(), int64(capacity); got != want {
+			t.Errorf("InUse after the background request was admitted = %d, want %d", got, want)
+		}
+		if got := p.Waiting(); got != 0 {
+			t.Errorf("Waiting after the queue drained = %d, want 0", got)
+		}
+		p.Release(2) // the holder
+		p.Release(2) // the background request
+	})
+}
+
+// TestPoolBackgroundBehindOverduePrimaryStaysQueued pins the documented limit
+// of the guard: the starvation threshold only promotes the head of the queue, so
+// a background waiter behind queued primaries stays queued past the deadline
+// while those primaries are still there, even when its weight would fit. Its
+// wait is bounded by those primaries clearing, not by the deadline alone.
+func TestPoolBackgroundBehindOverduePrimaryStaysQueued(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const capacity = 10
+		p := newTestPool(t, capacity)
+		ctx := context.Background()
+		if err := p.Acquire(ctx, 6); err != nil {
+			t.Fatalf("holding Acquire(6) = %v, want no error", err)
+		}
+
+		// primary(6) then primary(6): neither fits the free remainder of 4,
+		// and the backlog is what the review's corner case describes.
+		first := make(chan error, 1)
+		acquireAsyncWith(ctx, p, 6, PriorityPrimary, first)
+		synctest.Wait()
+		second := make(chan error, 1)
+		acquireAsyncWith(ctx, p, 6, PriorityPrimary, second)
+		synctest.Wait()
+		// background(2) fits the free 4, but two primaries are queued.
+		background := make(chan error, 1)
+		acquireAsyncWith(ctx, p, 2, PriorityBackground, background)
+		synctest.Wait()
+		expectBlocks(t, background, "background weight 2 fitting the remainder behind two primaries")
+
+		// Past the deadline the head is overdue, but the head is a primary
+		// that does not fit, so nothing behind it is admitted.
+		time.Sleep(DefaultStarvation)
+		synctest.Wait()
+		expectBlocks(t, background, "background weight 2 past the deadline")
+		if got, want := p.InUse(), int64(6); got != want {
+			t.Errorf("InUse with the backlog queued = %d, want the held %d", got, want)
+		}
+
+		// The primaries clearing is what admits it.
+		p.Release(6)
+		synctest.Wait()
+		expectAdmitted(t, first, "overdue primary head")
+		expectBlocks(t, background, "background weight 2 with one primary still queued")
+		p.Release(6)
+		synctest.Wait()
+		expectAdmitted(t, second, "second overdue primary head")
+		p.Release(6)
+		synctest.Wait()
+		expectAdmitted(t, background, "background weight 2 once no primary is queued")
 		p.Release(2)
 	})
 }

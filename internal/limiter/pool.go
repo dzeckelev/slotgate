@@ -38,8 +38,10 @@ const (
 	PriorityPrimary Priority = iota
 	// PriorityBackground is title generation and compaction. It is admitted
 	// only when no primary request is waiting, so background work cannot
-	// delay foreground work, unless it is the overdue head: the starvation
-	// guard still bounds a background wait, so it cannot starve either.
+	// delay foreground work. The starvation guard is what bounds the wait,
+	// and it only promotes the head of the queue: an overdue background head
+	// wins the next free weight, while a background waiter behind queued
+	// primaries waits until those primaries clear.
 	PriorityBackground
 )
 
@@ -199,10 +201,11 @@ func (p *Pool) AcquireWith(ctx context.Context, weight int64, priority Priority)
 	}
 	p.mu.Unlock()
 
-	// Only Acquire and Release change the budget, and every Release runs
-	// admit, so no deadline timer is needed: the starvation threshold only
-	// ever restricts admission, and restriction alone cannot leave capacity
-	// idle. The caller blocks on its channel until an admitter grants it.
+	// Only AcquireWith and Release change the budget, and both run admit, so no
+	// deadline timer is needed: the starvation threshold only ever restricts
+	// admission, and restriction alone cannot leave capacity idle. Priority
+	// changes who may take the free remainder, not that rule. The caller blocks
+	// on its channel until an admitter grants it.
 	select {
 	case <-w.done:
 		// ctx.Done wins over w.done when both are ready: Go selects randomly
@@ -224,6 +227,11 @@ func (p *Pool) AcquireWith(ctx context.Context, weight int64, priority Priority)
 	defer p.mu.Unlock()
 	if !w.granted {
 		p.remove(w)
+		// Removing a waiter can relax the queue for the one behind it: a
+		// cancelled primary no longer holds back a background waiter whose
+		// weight already fits the free remainder. Re-run admit so that
+		// capacity is not left idle until the next Release.
+		p.admit()
 		return ctx.Err()
 	}
 	// The grant and the cancellation raced. The slot is ours, so it is
@@ -266,6 +274,8 @@ func (p *Pool) Release(weight int64) {
 //
 // The scan only proceeds past a waiter that does not fit or that priority holds
 // back, and every grant consumes weight, so it terminates and never polls.
+// Every caller that removes a waiter re-runs admit for the same reason a
+// Release does: the queue behind the removal may now be admissible.
 func (p *Pool) admit() {
 	now := p.now()
 	primaries := p.primaryWaiters()
