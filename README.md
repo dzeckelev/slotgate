@@ -87,7 +87,7 @@ request from being passed over indefinitely.
 Admission is event-driven: waiters block on a channel and only an acquire or a release
 re-runs admission, so there is no polling loop and no deadline timer. Each admitted
 request logs `waited_ms`, the time it queued for capacity, and `/slots` reports the head
-of the queue's wait as `oldest_queued_ms`.
+of the queue's wait as `oldest_wait_ms`.
 
 ### Model extraction
 
