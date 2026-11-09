@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -28,10 +29,20 @@ func freeAddr(t *testing.T) string {
 }
 
 func TestRunServesAndShutsDown(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got, want := r.URL.RequestURI(), "/v1/chat/completions?stream=true"; got != want {
+			t.Errorf("upstream request URI = %q, want %q", got, want)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
 	addr := freeAddr(t)
 	t.Setenv(config.EnvConfig, filepath.Join(t.TempDir(), "absent.yaml"))
 	t.Setenv(config.EnvListen, addr)
 	t.Setenv(config.EnvCapacity, "4")
+	t.Setenv(config.EnvUpstream, upstream.URL+"/v1")
 
 	done := make(chan error, 1)
 	go func() { done <- run(nil, io.Discard) }()
@@ -57,14 +68,17 @@ func TestRunServesAndShutsDown(t *testing.T) {
 		t.Fatalf("healthz = %d %q", resp.StatusCode, body)
 	}
 
-	r, err := client.Get("http://" + addr + "/v1/chat/completions")
+	r, err := client.Get("http://" + addr + "/v1/chat/completions?stream=true")
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.Copy(io.Discard, r.Body)
+	proxied, _ := io.ReadAll(r.Body)
 	r.Body.Close()
-	if r.StatusCode != http.StatusNotImplemented {
-		t.Fatalf("placeholder status = %d, want 501", r.StatusCode)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("proxied status = %d, want 200", r.StatusCode)
+	}
+	if string(proxied) != "data: [DONE]\n\n" {
+		t.Fatalf("proxied body = %q, want the upstream stream", proxied)
 	}
 
 	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {

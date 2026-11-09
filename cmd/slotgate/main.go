@@ -1,6 +1,7 @@
 // Command slotgate is a local weighted-concurrency gate in front of an
-// OpenAI-compatible provider. This scaffold starts the HTTP listener with a
-// placeholder handler; proxying and limiting arrive in later issues.
+// OpenAI-compatible provider. It streams /v1 requests through to the upstream
+// unchanged; the weighted semaphore, start bucket, retries and /slots arrive in
+// later issues.
 package main
 
 import (
@@ -13,12 +14,15 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"slotgate/internal/config"
+	"slotgate/internal/gate"
+	"slotgate/internal/proxy"
 )
 
 func main() {
@@ -59,7 +63,11 @@ func run(args []string, stderr io.Writer) error {
 		return enc.Encode(cfg)
 	}
 
-	handler := newPlaceholderHandler(cfg, table, logger)
+	upstream, err := url.Parse(cfg.Upstream)
+	if err != nil {
+		return fmt.Errorf("parse upstream %q: %w", cfg.Upstream, err)
+	}
+	handler := newHandler(upstream, logger)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -121,20 +129,18 @@ func newLogger(cfg config.Log, w io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(w, opts))
 }
 
-// newPlaceholderHandler is a stand-in for the real proxy: /healthz reports
-// liveness, everything else returns 501 so the scaffold is not mistaken for a
-// working gate. The resolved weight table arrives pre-parsed so the proxy and
-// limiter never re-read configuration per request.
-func newPlaceholderHandler(cfg config.Config, table config.Table, logger *slog.Logger) http.Handler {
+// newHandler builds slotgate's HTTP surface: liveness, the admission gate and
+// the pass-through proxy. The gate runs with no admitter until the weighted
+// semaphore (#3) exists: limiter.NewGate is the implementation that plugs in,
+// and #7 supplies the model to weight function.
+func newHandler(upstream *url.URL, logger *slog.Logger) http.Handler {
+	proxied := proxy.New(proxy.Config{Upstream: upstream, Logger: logger})
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, "ok")
 	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		// Never log headers: the Authorization value is a secret slotgate must not see.
-		logger.Debug("placeholder request", "method", r.Method, "path", r.URL.Path)
-		http.Error(w, "slotgate: proxying not implemented yet", http.StatusNotImplemented)
-	})
+	// Never log headers: the Authorization value is a secret slotgate must not see.
+	mux.Handle("/v1/", gate.New(gate.Options{Proxy: proxied, Logger: logger}))
 	return mux
 }
