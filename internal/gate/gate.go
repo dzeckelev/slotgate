@@ -1,14 +1,14 @@
-// Package gate wires the streamed pass-through proxy together with slotgate's
-// two admission limits.
+// Package gate serves slotgate's /v1 surface: admission through the limiter,
+// then the pass-through proxy.
 //
-// Admission happens in RESEARCH.md section 5.4 order: a request-start token
-// first, then a weighted slot, and the slot is held until the response body has
-// been fully streamed or closed (section 5.1). Both limits are optional seams
-// so the proxy can be served before the limiter lands, and so issues #3
-// (weighted semaphore) and #5 (start token bucket) plug in without editing this
-// package.
+// Admission is a single seam. internal/limiter.Gate is the implementation that
+// chains the limits in RESEARCH.md section 5.4 order (a request-start token
+// first, then the weighted slot) and returns a release the caller runs once the
+// response body has been fully streamed or closed (section 5.1). The seam is an
+// interface declared here, as the consumer, so the proxy can be served before
+// the limiter is wired in and tests can substitute a double.
 //
-// The /v1/models endpoint bypasses both seams entirely.
+// The /v1/models endpoint bypasses admission entirely.
 package gate
 
 import (
@@ -17,21 +17,14 @@ import (
 	"net/http"
 )
 
-// A startLimiter admits one request start. slotgate never returns a 429 to the
-// client, so the wait is blocking and ends early only when ctx is cancelled.
-type startLimiter interface {
-	// WaitStart blocks until a request-start token is available. A nil error
-	// means the request may proceed. It must not hold a slot while waiting.
-	WaitStart(ctx context.Context) error
-}
-
-// A slotLimiter acquires weight units of slotgate's global weighted budget.
-type slotLimiter interface {
-	// Acquire blocks until weight units are free or ctx is cancelled.
+// An admitter applies slotgate's admission limits and owns the release of
+// whatever capacity the request holds.
+type admitter interface {
+	// Acquire blocks until the request is admitted or ctx is cancelled.
 	//
-	// The slot outlives this call, so the returned release is the new owner of
-	// the derived context: the caller must call it exactly once, after the
-	// response body has been consumed or closed.
+	// The capacity outlives this call, so the returned release is the new
+	// owner of any derived context: the caller must call it exactly once, after
+	// the response body has been consumed or closed.
 	Acquire(ctx context.Context, weight int64) (release func(), err error)
 }
 
@@ -39,15 +32,10 @@ type slotLimiter interface {
 type Options struct {
 	// Proxy is the pass-through proxy; it is required.
 	Proxy http.Handler
-	// Logger records admission failures and per-request detail. A nil Logger
-	// discards them.
+	// Logger records admission failures. A nil Logger discards them.
 	Logger *slog.Logger
-	// Starts, when non-nil, must hand out a start token before the slot is
-	// acquired.
-	Starts startLimiter
-	// Slots, when non-nil, must grant the request's weight before it is
-	// forwarded.
-	Slots slotLimiter
+	// Admitter, when non-nil, must admit the request before it is forwarded.
+	Admitter admitter
 	// Weight resolves the scaled slot weight of a request. It must return 0
 	// for requests that must not queue, such as GETs and bodies without a
 	// model. A nil Weight treats every request as weight 0, i.e. unlimited.
@@ -57,11 +45,10 @@ type Options struct {
 // Handler is slotgate's HTTP entry point: it admits a request, then streams it
 // through the proxy.
 type Handler struct {
-	proxy  http.Handler
-	logger *slog.Logger
-	starts startLimiter
-	slots  slotLimiter
-	weight func(r *http.Request) int64
+	proxy    http.Handler
+	logger   *slog.Logger
+	admitter admitter
+	weight   func(r *http.Request) int64
 }
 
 // New returns a Handler that serves /v1/* through opt.Proxy.
@@ -75,11 +62,10 @@ func New(opt Options) *Handler {
 		weight = func(*http.Request) int64 { return 0 }
 	}
 	return &Handler{
-		proxy:  opt.Proxy,
-		logger: logger,
-		starts: opt.Starts,
-		slots:  opt.Slots,
-		weight: weight,
+		proxy:    opt.Proxy,
+		logger:   logger,
+		admitter: opt.Admitter,
+		weight:   weight,
 	}
 }
 
@@ -102,34 +88,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.proxy.ServeHTTP(w, r)
 }
 
-// admit applies both limits in order and returns the slot release for the
-// caller to defer. It reports false when it has already answered the client.
+// admit returns the release for the caller to defer. It reports false when it
+// has already answered the client.
 func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (release func(), ok bool) {
-	ctx := r.Context()
-
-	if h.starts != nil {
-		if err := h.starts.WaitStart(ctx); err != nil {
-			h.abort(w, r, "wait for request-start token", err)
-			return nil, false
-		}
-	}
-
 	weight := h.weight(r)
-	if h.slots == nil || weight <= 0 {
+	if h.admitter == nil || weight <= 0 {
 		return func() {}, true
 	}
-	release, err := h.slots.Acquire(ctx, weight)
+	release, err := h.admitter.Acquire(r.Context(), weight)
 	if err != nil {
-		h.abort(w, r, "acquire slot", err)
+		h.abort(w, r, err)
 		return nil, false
 	}
 	return release, true
 }
 
-// abort answers a request whose admission was cancelled, typically by a client
-// disconnect. Header values are never logged: Authorization is a secret.
-func (h *Handler) abort(w http.ResponseWriter, r *http.Request, action string, err error) {
-	h.logger.Info("request not admitted", "method", r.Method, "path", r.URL.Path, "reason", action, "error", err)
+// abort answers a request that was not admitted, typically because the client
+// disconnected while it waited. Header values are never logged: Authorization
+// is a secret.
+func (h *Handler) abort(w http.ResponseWriter, r *http.Request, err error) {
+	h.logger.Info("request not admitted", "method", r.Method, "path", r.URL.Path, "error", err)
 	// A cancelled client cannot read the response, but writing it keeps the
 	// handler honest for genuine admission failures.
 	w.WriteHeader(http.StatusRequestTimeout)

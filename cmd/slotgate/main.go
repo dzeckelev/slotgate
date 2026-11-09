@@ -130,9 +130,9 @@ func newLogger(cfg config.Log, w io.Writer) *slog.Logger {
 }
 
 // newHandler builds slotgate's HTTP surface: liveness, the admission gate and
-// the pass-through proxy. The gate currently runs with no limiter seams; issues
-// #3 (weighted semaphore), #5 (start tokens) and #7 (model to weight) plug
-// into gate.Options without touching this wiring beyond filling the fields.
+// the pass-through proxy. The gate runs with no admitter until the weighted
+// semaphore (#3) exists: limiter.NewGate is the implementation that plugs in,
+// and #7 supplies the model to weight function.
 func newHandler(upstream *url.URL, logger *slog.Logger) http.Handler {
 	proxied := proxy.New(proxy.Config{Upstream: upstream, Logger: logger})
 	mux := http.NewServeMux()

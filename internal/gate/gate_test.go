@@ -7,21 +7,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"slotgate/internal/limiter"
 )
 
-// fakeStarts records request-start waits. A nil err admits the request.
-type fakeStarts struct {
-	calls atomic.Int64
-	err   error
-}
-
-func (f *fakeStarts) WaitStart(ctx context.Context) error {
-	f.calls.Add(1)
-	return f.err
-}
-
-// fakeSlots records slot acquisitions and blocks them on hold when non-nil.
-type fakeSlots struct {
+// fakeAdmitter records admitted weights. A nil err admits the request; hold
+// blocks admission until it is closed.
+type fakeAdmitter struct {
 	mu       sync.Mutex
 	weights  []int64
 	err      error
@@ -29,7 +21,7 @@ type fakeSlots struct {
 	released atomic.Int64
 }
 
-func (f *fakeSlots) Acquire(ctx context.Context, weight int64) (func(), error) {
+func (f *fakeAdmitter) Acquire(ctx context.Context, weight int64) (func(), error) {
 	f.mu.Lock()
 	f.weights = append(f.weights, weight)
 	f.mu.Unlock()
@@ -46,7 +38,7 @@ func (f *fakeSlots) Acquire(ctx context.Context, weight int64) (func(), error) {
 	return func() { f.released.Add(1) }, nil
 }
 
-func (f *fakeSlots) acquired() []int64 {
+func (f *fakeAdmitter) admitted() []int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]int64(nil), f.weights...)
@@ -60,17 +52,15 @@ func okProxy(calls *atomic.Int64) http.Handler {
 	})
 }
 
-func TestModelsBypassesBothLimits(t *testing.T) {
-	starts := &fakeStarts{}
-	slots := &fakeSlots{hold: make(chan struct{})}
-	defer close(slots.hold)
+func TestModelsBypassesAdmission(t *testing.T) {
+	admitter := &fakeAdmitter{hold: make(chan struct{})}
+	defer close(admitter.hold)
 	var proxied atomic.Int64
 
 	h := New(Options{
-		Proxy:  okProxy(&proxied),
-		Starts: starts,
-		Slots:  slots,
-		Weight: func(*http.Request) int64 { return 4 },
+		Proxy:    okProxy(&proxied),
+		Admitter: admitter,
+		Weight:   func(*http.Request) int64 { return 4 },
 	})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
@@ -78,65 +68,34 @@ func TestModelsBypassesBothLimits(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /v1/models status = %d, want %d", rec.Code, http.StatusOK)
 	}
-	if got := starts.calls.Load(); got != 0 {
-		t.Errorf("GET /v1/models start waits = %d, want 0", got)
-	}
-	if got := slots.acquired(); len(got) != 0 {
-		t.Errorf("GET /v1/models slot acquires = %v, want none", got)
+	if got := admitter.admitted(); len(got) != 0 {
+		t.Errorf("GET /v1/models admitted weights = %v, want none", got)
 	}
 	if got := proxied.Load(); got != 1 {
 		t.Errorf("GET /v1/models proxy calls = %d, want 1", got)
 	}
 }
 
-func TestStartTokenBeforeSlot(t *testing.T) {
-	var mu sync.Mutex
-	var order []string
-	starts := &orderStarts{record: func() {
-		mu.Lock()
-		defer mu.Unlock()
-		order = append(order, "start")
-	}}
-	slots := &orderSlots{record: func() {
-		mu.Lock()
-		defer mu.Unlock()
-		order = append(order, "slot")
-	}}
+func TestAdmissionUsesRequestWeight(t *testing.T) {
+	admitter := &fakeAdmitter{}
 	h := New(Options{
-		Proxy:  okProxy(new(atomic.Int64)),
-		Starts: starts,
-		Slots:  slots,
-		Weight: func(*http.Request) int64 { return 2 },
+		Proxy:    okProxy(new(atomic.Int64)),
+		Admitter: admitter,
+		Weight:   func(*http.Request) int64 { return 4 },
 	})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
 
-	mu.Lock()
-	defer mu.Unlock()
-	if len(order) != 2 || order[0] != "start" || order[1] != "slot" {
-		t.Fatalf("admission order = %v, want [start slot]", order)
+	if got := admitter.admitted(); len(got) != 1 || got[0] != 4 {
+		t.Fatalf("admitted weights = %v, want [4]", got)
 	}
-	if slots.released != 1 {
-		t.Errorf("slot releases = %d, want 1", slots.released)
+	if got := admitter.released.Load(); got != 1 {
+		t.Errorf("releases = %d, want 1", got)
 	}
 }
 
-type orderStarts struct{ record func() }
-
-func (o *orderStarts) WaitStart(context.Context) error { o.record(); return nil }
-
-type orderSlots struct {
-	record   func()
-	released int
-}
-
-func (o *orderSlots) Acquire(context.Context, int64) (func(), error) {
-	o.record()
-	return func() { o.released++ }, nil
-}
-
-func TestSlotHeldUntilProxyReturns(t *testing.T) {
-	slots := &fakeSlots{}
+func TestCapacityHeldUntilProxyReturns(t *testing.T) {
+	admitter := &fakeAdmitter{}
 	entered := make(chan struct{})
 	finish := make(chan struct{})
 	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -145,9 +104,9 @@ func TestSlotHeldUntilProxyReturns(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	h := New(Options{
-		Proxy:  proxy,
-		Slots:  slots,
-		Weight: func(*http.Request) int64 { return 2 },
+		Proxy:    proxy,
+		Admitter: admitter,
+		Weight:   func(*http.Request) int64 { return 2 },
 	})
 
 	done := make(chan struct{})
@@ -157,37 +116,22 @@ func TestSlotHeldUntilProxyReturns(t *testing.T) {
 	}()
 
 	<-entered
-	if got := slots.released.Load(); got != 0 {
-		t.Errorf("slot releases while response is streaming = %d, want 0", got)
+	if got := admitter.released.Load(); got != 0 {
+		t.Errorf("releases while the response is streaming = %d, want 0", got)
 	}
 	close(finish)
 	<-done
-	if got := slots.released.Load(); got != 1 {
-		t.Errorf("slot releases after response completed = %d, want 1", got)
+	if got := admitter.released.Load(); got != 1 {
+		t.Errorf("releases after the response completed = %d, want 1", got)
 	}
 }
 
-func TestAdmissionUsesRequestWeight(t *testing.T) {
-	slots := &fakeSlots{}
+func TestZeroWeightSkipsAdmission(t *testing.T) {
+	admitter := &fakeAdmitter{}
 	h := New(Options{
-		Proxy:  okProxy(new(atomic.Int64)),
-		Slots:  slots,
-		Weight: func(*http.Request) int64 { return 4 },
-	})
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
-
-	if got := slots.acquired(); len(got) != 1 || got[0] != 4 {
-		t.Fatalf("slot weights = %v, want [4]", got)
-	}
-}
-
-func TestZeroWeightSkipsSlot(t *testing.T) {
-	slots := &fakeSlots{}
-	h := New(Options{
-		Proxy:  okProxy(new(atomic.Int64)),
-		Slots:  slots,
-		Weight: func(*http.Request) int64 { return 0 },
+		Proxy:    okProxy(new(atomic.Int64)),
+		Admitter: admitter,
+		Weight:   func(*http.Request) int64 { return 0 },
 	})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/embeddings", nil))
@@ -195,42 +139,38 @@ func TestZeroWeightSkipsSlot(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
 	}
-	if got := slots.acquired(); len(got) != 0 {
-		t.Errorf("slot acquires = %v, want none for weight 0", got)
+	if got := admitter.admitted(); len(got) != 0 {
+		t.Errorf("admitted weights = %v, want none for weight 0", got)
 	}
 }
 
-func TestAdmissionFailureAnswersAndSkipsLaterLimit(t *testing.T) {
-	tests := []struct {
-		name   string
-		starts *fakeStarts
-		slots  *fakeSlots
-	}{
-		{name: "start wait cancelled", starts: &fakeStarts{err: context.Canceled}, slots: &fakeSlots{}},
-		{name: "slot acquire cancelled", starts: &fakeStarts{}, slots: &fakeSlots{err: context.Canceled}},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var proxied atomic.Int64
-			h := New(Options{
-				Proxy:  okProxy(&proxied),
-				Starts: tc.starts,
-				Slots:  tc.slots,
-				Weight: func(*http.Request) int64 { return 2 },
-			})
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+func TestAdmissionFailureAnswersAndSkipsProxy(t *testing.T) {
+	admitter := &fakeAdmitter{err: context.Canceled}
+	var proxied atomic.Int64
+	h := New(Options{
+		Proxy:    okProxy(&proxied),
+		Admitter: admitter,
+		Weight:   func(*http.Request) int64 { return 2 },
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
 
-			if rec.Code != http.StatusRequestTimeout {
-				t.Fatalf("status = %d, want %d", rec.Code, http.StatusRequestTimeout)
-			}
-			if got := proxied.Load(); got != 0 {
-				t.Errorf("proxy calls = %d, want 0 after admission failure", got)
-			}
-			if tc.starts.err != nil && len(tc.slots.acquired()) != 0 {
-				t.Errorf("slot acquired after start failure: %v", tc.slots.acquired())
-			}
-		})
+	if rec.Code != http.StatusRequestTimeout {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusRequestTimeout)
+	}
+	if got := proxied.Load(); got != 0 {
+		t.Errorf("proxy calls = %d, want 0 after admission failure", got)
+	}
+}
+
+func TestUnsetAdmitterForwards(t *testing.T) {
+	var proxied atomic.Int64
+	h := New(Options{Proxy: okProxy(&proxied)})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+
+	if rec.Code != http.StatusOK || proxied.Load() != 1 {
+		t.Fatalf("status = %d, proxy calls = %d, want 200 and 1", rec.Code, proxied.Load())
 	}
 }
 
@@ -254,13 +194,56 @@ func TestBypassPath(t *testing.T) {
 	}
 }
 
-func TestUnusedLimitsAreOptional(t *testing.T) {
-	var proxied atomic.Int64
-	h := New(Options{Proxy: okProxy(&proxied)})
+// TestLimiterGateAdmits proves the seam accepts the real limiter, so #3/#5
+// wiring needs no adapter. The start bucket is empty beyond its single token
+// and the double semaphore records what the gate asks for.
+func TestLimiterGateAdmits(t *testing.T) {
+	bucket, err := limiter.New(1, 1)
+	if err != nil {
+		t.Fatalf("limiter.New = %v, want no error", err)
+	}
+	slots := &recordingSlots{}
+	h := New(Options{
+		Proxy:    okProxy(new(atomic.Int64)),
+		Admitter: limiter.NewGate(bucket, slots),
+		Weight:   func(*http.Request) int64 { return 2 },
+	})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
 
-	if rec.Code != http.StatusOK || proxied.Load() != 1 {
-		t.Fatalf("status = %d, proxy calls = %d, want 200 and 1", rec.Code, proxied.Load())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
 	}
+	if got := slots.acquired(); len(got) != 1 || got[0] != 2 {
+		t.Fatalf("semaphore acquires = %v, want [2]", got)
+	}
+	if got := slots.releases; len(got) != 1 || got[0] != 2 {
+		t.Errorf("semaphore releases = %v, want [2]", got)
+	}
+}
+
+// recordingSlots is the weighted semaphore slice limiter.Gate consumes.
+type recordingSlots struct {
+	mu       sync.Mutex
+	got      []int64
+	releases []int64
+}
+
+func (r *recordingSlots) Acquire(ctx context.Context, weight int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.got = append(r.got, weight)
+	return nil
+}
+
+func (r *recordingSlots) Release(weight int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.releases = append(r.releases, weight)
+}
+
+func (r *recordingSlots) acquired() []int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]int64(nil), r.got...)
 }
