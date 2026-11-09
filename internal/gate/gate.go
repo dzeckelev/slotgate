@@ -89,6 +89,10 @@ type Options struct {
 	// bodies without a model. A nil Resolve treats every request as weight 0,
 	// i.e. unlimited. The model it reports is only used for the request log.
 	Resolve func(r *http.Request) Request
+	// HoldWarn is how long a request may hold its slot before a WARN is logged
+	// (RESEARCH.md section 5.2). Zero means DefaultHoldWarn; a negative value
+	// disables the warning, for tests and short-lived runs.
+	HoldWarn time.Duration
 }
 
 // Handler is slotgate's HTTP entry point: it admits a request, then streams it
@@ -100,6 +104,8 @@ type Handler struct {
 	budget      Budget
 	calibration Calibration
 	resolve     func(r *http.Request) Request
+	// hold is the slot-hold watchdog; nil when it is disabled.
+	hold *watchdog
 
 	// models counts admitted requests per model. The mutex is only taken on
 	// the admission and release paths, never while streaming.
@@ -117,6 +123,10 @@ func New(opt Options) *Handler {
 	if resolve == nil {
 		resolve = func(*http.Request) Request { return Request{} }
 	}
+	holdWarn := opt.HoldWarn
+	if holdWarn == 0 {
+		holdWarn = DefaultHoldWarn
+	}
 	return &Handler{
 		proxy:       opt.Proxy,
 		logger:      logger,
@@ -124,6 +134,7 @@ func New(opt Options) *Handler {
 		budget:      opt.Budget,
 		calibration: opt.Calibration,
 		resolve:     resolve,
+		hold:        newWatchdog(holdWarn, logger),
 		models:      make(map[string]int64),
 	}
 }
@@ -153,18 +164,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Weight > 0 {
-		h.hold(req.Model)
+		h.holdRequest(req.Model)
 		// Release after the proxy returns, which is once the response body has
 		// been streamed or closed: a slot must cover the whole SSE stream, not
-		// only the response headers (RESEARCH.md section 5.1).
+		// only the response headers (RESEARCH.md section 5.1). The deferred
+		// finish is the release on every path, including a client that
+		// disconnects mid-stream (`r.Context()`) and a panic in the proxy.
 		defer h.finish(req.Model, release)
+		// The watchdog is armed for exactly the span the slot is held and is
+		// disarmed by the defer above on that same span: it warns about a hold
+		// that outlives the threshold and never releases capacity itself. A
+		// weightless request holds no slot, so it is not watched.
+		defer h.hold.watch(req, r)()
 	} else {
 		defer release()
 	}
 
 	rec := &recorder{ResponseWriter: w}
 	upstreamStart := time.Now()
-	h.proxy.ServeHTTP(rec, r)
+	h.serveProxy(w, r, rec)
 	h.logRequest(r, req, rec, waited, time.Since(upstreamStart))
 }
 
@@ -233,8 +251,8 @@ func (h *Handler) abort(w http.ResponseWriter, r *http.Request, err error) {
 	w.WriteHeader(http.StatusRequestTimeout)
 }
 
-// hold counts one admitted request for model.
-func (h *Handler) hold(model string) {
+// holdRequest counts one admitted request for model.
+func (h *Handler) holdRequest(model string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.models[model]++

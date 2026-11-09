@@ -344,9 +344,9 @@ func TestSlotsReportIsNotAdmitted(t *testing.T) {
 		Calibration: fakeCalibration{slotsInUse: 5, absorbed: 3},
 		Resolve:     modelWeight("glm-5.3:dev", 4),
 	})
-	h.hold("glm-5.3:dev")
-	h.hold("glm-5.3:dev")
-	h.hold("mimo-v2.6-flash:dev")
+	h.holdRequest("glm-5.3:dev")
+	h.holdRequest("glm-5.3:dev")
+	h.holdRequest("mimo-v2.6-flash:dev")
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/slots", nil))
