@@ -8,8 +8,9 @@ Contributors: read [AGENTS.md](AGENTS.md) and the repository conventions in
 
 Status: **scaffold only.** The listener, config loader, graceful shutdown, the
 pass-through streaming proxy, the request-start token bucket (`internal/limiter`) and
-the process-wide weighted semaphore (`limiter.Pool`) with its `/slots` report exist;
-retries and model-weight lookup do not yet.
+the process-wide weighted slot budget (`limiter.Pool`) with its `/slots` report exist,
+including out-of-order admission and the starvation guard; retries and model-weight
+lookup do not yet.
 
 ## Build and run
 
@@ -22,7 +23,8 @@ curl -s http://127.0.0.1:8790/healthz   # ok
 The proxy forwards `/v1/*` to the configured upstream unchanged: method, path, query
 string, headers (minus hop-by-hop ones) and body, with SSE responses flushed as they
 arrive instead of buffered. `/healthz` answers `ok` locally, and `GET /slots` reports
-the weighted budget (`capacity`, `in_use`, `queued`) without consuming a slot.
+the weighted budget (`capacity`, `in_use`, `queued`, `oldest_queued_ms`) without
+consuming a slot.
 
 ## Configuration
 
@@ -51,6 +53,22 @@ normalize to the same model name (trimmed, case-folded) are rejected. The
 `default_weight` bound matters: an unlisted model heavier than the whole capacity
 could never be admitted. The resolved table is built once and handed to the
 limiter and the proxy.
+
+### Admission order
+
+Waiters queue in arrival order, but a request does not have to wait for the head to
+finish (RESEARCH.md section 5.3). When the head cannot fit the free remainder, later
+requests that do fit are admitted ahead of it, so the budget is not left idle behind
+one heavy request. `admission.starvation_ms` (default `30000`) bounds that bypass: once
+the head has waited that long it wins as soon as its whole weight is free, and no
+request behind it may take the freed slots first. `0` also means the default, and config
+validation rejects a negative value, because the guard is the only thing keeping a heavy
+request from being passed over indefinitely.
+
+Admission is event-driven: waiters block on a channel and only an acquire or a release
+re-runs admission, so there is no polling loop and no deadline timer. Each admitted
+request logs `waited_ms`, the time it queued for capacity, and `/slots` reports the head
+of the queue's wait as `oldest_queued_ms`.
 
 Env overrides (applied after the file):
 

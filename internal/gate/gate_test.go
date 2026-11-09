@@ -1,41 +1,46 @@
 package gate
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"slotgate/internal/limiter"
 )
 
 // fakeAdmitter records admitted weights. A nil err admits the request; hold
-// blocks admission until it is closed.
+// blocks admission until it is closed, and waited is reported as the queue wait.
 type fakeAdmitter struct {
 	mu       sync.Mutex
 	weights  []int64
 	err      error
 	hold     chan struct{}
+	waited   time.Duration
 	released atomic.Int64
 }
 
-func (f *fakeAdmitter) Acquire(ctx context.Context, weight int64) (func(), error) {
+func (f *fakeAdmitter) Acquire(ctx context.Context, weight int64) (func(), time.Duration, error) {
 	f.mu.Lock()
 	f.weights = append(f.weights, weight)
 	f.mu.Unlock()
 	if f.err != nil {
-		return nil, f.err
+		return nil, 0, f.err
 	}
 	if f.hold != nil {
 		select {
 		case <-f.hold:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		}
 	}
-	return func() { f.released.Add(1) }, nil
+	return func() { f.released.Add(1) }, f.waited, nil
 }
 
 func (f *fakeAdmitter) admitted() []int64 {
@@ -270,7 +275,7 @@ func TestSlotsReportIsNotAdmitted(t *testing.T) {
 	if got, want := rec.Header().Get("Content-Type"), "application/json"; got != want {
 		t.Errorf("GET /slots Content-Type = %q, want %q", got, want)
 	}
-	if got, want := rec.Body.String(), `{"capacity":10,"in_use":6,"queued":2}`+"\n"; got != want {
+	if got, want := rec.Body.String(), `{"capacity":10,"in_use":6,"queued":2,"oldest_queued_ms":0}`+"\n"; got != want {
 		t.Errorf("GET /slots body = %q, want %q", got, want)
 	}
 	if got := admitter.admitted(); len(got) != 0 {
@@ -326,5 +331,50 @@ func TestSlotsNonGetNeverReachesProxy(t *testing.T) {
 		if got := admitter.admitted(); len(got) != 0 {
 			t.Errorf("%s /slots admitted weights = %v, want none", method, got)
 		}
+	}
+}
+
+// TestAdmissionLogsWaitedMS covers the waited_ms field of the per-request log
+// line: the admitter reports the queue wait and the handler records it in
+// milliseconds (RESEARCH.md sections 5.3 and 8).
+func TestAdmissionLogsWaitedMS(t *testing.T) {
+	var logged bytes.Buffer
+	admitter := &fakeAdmitter{waited: 1500 * time.Millisecond}
+	var proxied atomic.Int64
+	h := New(Options{
+		Proxy:    okProxy(&proxied),
+		Logger:   slog.New(slog.NewJSONHandler(&logged, nil)),
+		Admitter: admitter,
+		Weight:   func(*http.Request) int64 { return 4 },
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	line := logged.String()
+	for _, want := range []string{`"waited_ms":1500`, `"weight":4`, `"path":"/v1/chat/completions"`} {
+		if !strings.Contains(line, want) {
+			t.Errorf("log line %q does not contain %q", line, want)
+		}
+	}
+}
+
+// TestSlotsReportsOldestQueuedMS keeps the aggregate queue wait in the /slots
+// report: it is the closest number to waited_ms an aggregate can carry.
+func TestSlotsReportsOldestQueuedMS(t *testing.T) {
+	var proxied atomic.Int64
+	h := New(Options{
+		Proxy:  okProxy(&proxied),
+		Slots:  func() Slots { return Slots{Capacity: 10, InUse: 6, Queued: 1, OldestQueuedMS: 250} },
+		Weight: func(*http.Request) int64 { return 0 },
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/slots", nil))
+
+	want := `{"capacity":10,"in_use":6,"queued":1,"oldest_queued_ms":250}` + "\n"
+	if got := rec.Body.String(); got != want {
+		t.Errorf("GET /slots body = %q, want %q", got, want)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 // Gate enforces slotgate's two limits in the order RESEARCH.md section 5.4
@@ -14,8 +15,8 @@ type Gate struct {
 	slots  weightedSlots
 }
 
-// weightedSlots is the slice of the weighted semaphore the gate needs. The
-// consumer declares it, so the semaphore package exports no interface.
+// weightedSlots is the slice of the weighted slot budget the gate needs. The
+// consumer declares it, so the pool package exports no interface.
 type weightedSlots interface {
 	Acquire(ctx context.Context, weight int64) error
 	Release(weight int64)
@@ -28,16 +29,24 @@ func NewGate(b *Bucket, slots weightedSlots) *Gate {
 
 // Acquire takes a start token and then weight slots. The returned release hands
 // the slots back and must be called exactly once, typically with defer, after
-// the response body has been consumed or closed. Cancelling ctx aborts either
-// wait with no capacity held.
-func (g *Gate) Acquire(ctx context.Context, weight int64) (release func(), err error) {
+// the response body has been consumed or closed.
+//
+// waited is how long the request was queued for its slot, which is the waited_ms
+// field of the per-request log line (RESEARCH.md sections 5.3 and 8). The wait
+// for the start token is not part of it: waited_ms measures concurrency queueing,
+// not the start budget.
+//
+// Cancelling ctx aborts either wait with no capacity held.
+func (g *Gate) Acquire(ctx context.Context, weight int64) (release func(), waited time.Duration, err error) {
 	if err := g.bucket.Wait(ctx); err != nil {
-		return nil, fmt.Errorf("wait for start token: %w", err)
+		return nil, 0, fmt.Errorf("wait for start token: %w", err)
 	}
+	start := time.Now()
 	if err := g.slots.Acquire(ctx, weight); err != nil {
-		return nil, fmt.Errorf("acquire %d slot: %w", weight, err)
+		return nil, 0, fmt.Errorf("acquire %d slot: %w", weight, err)
 	}
-	return func() { g.slots.Release(weight) }, nil
+	waited = time.Since(start)
+	return func() { g.slots.Release(weight) }, waited, nil
 }
 
 // Refresh consumes the provider's rate-limit headers from an upstream response.

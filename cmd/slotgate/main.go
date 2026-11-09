@@ -69,8 +69,12 @@ func run(args []string, stderr io.Writer) error {
 		return fmt.Errorf("parse upstream %q: %w", cfg.Upstream, err)
 	}
 	// One pool for the whole process: the local weighted budget is the source
-	// of truth for concurrency (RESEARCH.md section 2.3).
-	pool, err := limiter.NewPool(table.Capacity())
+	// of truth for concurrency (RESEARCH.md section 2.3). Its admission order
+	// is FIFO with out-of-order admission and a starvation guard (section 5.3).
+	pool, err := limiter.NewPoolWith(limiter.Options{
+		Capacity:   table.Capacity(),
+		Starvation: time.Duration(cfg.Admission.StarvationMS) * time.Millisecond,
+	})
 	if err != nil {
 		return err
 	}
@@ -89,7 +93,8 @@ func run(args []string, stderr io.Writer) error {
 	}
 	logger.Info("listening", "addr", ln.Addr().String(), "upstream", cfg.Upstream,
 		"capacity", cfg.Capacity, "scaled_capacity", table.Capacity(),
-		"scaled_default_weight", table.DefaultWeight())
+		"scaled_default_weight", table.DefaultWeight(),
+		"starvation_ms", cfg.Admission.StarvationMS)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -160,7 +165,12 @@ func newHandler(upstream *url.URL, logger *slog.Logger, pool *limiter.Pool, star
 		Logger:   logger,
 		Admitter: admitter,
 		Slots: func() gate.Slots {
-			return gate.Slots{Capacity: pool.Capacity(), InUse: pool.InUse(), Queued: pool.Waiting()}
+			return gate.Slots{
+				Capacity:       pool.Capacity(),
+				InUse:          pool.InUse(),
+				Queued:         pool.Waiting(),
+				OldestQueuedMS: pool.OldestWait().Milliseconds(),
+			}
 		},
 	}))
 	// Never log headers: the Authorization value is a secret slotgate must not see.
