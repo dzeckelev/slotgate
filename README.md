@@ -6,8 +6,9 @@ Local weighted-concurrency gate in front of an OpenAI-compatible provider
 Contributors: read [AGENTS.md](AGENTS.md) and the repository conventions in
 [docs/go-style.md](docs/go-style.md) before changing code.
 
-Status: **scaffold only.** The listener, config loader and graceful shutdown exist;
-proxying, weighted semaphore, retries and `/slots` do not yet.
+Status: **scaffold only.** The listener, config loader, graceful shutdown and the
+request-start token bucket (`internal/limiter`) exist; proxying, weighted semaphore,
+retries and `/slots` do not yet.
 
 ## Build and run
 
