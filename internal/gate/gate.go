@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -112,11 +113,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // admit returns the release for the caller to defer. It reports false when it
 // has already answered the client.
 func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (release func(), ok bool) {
-	// Resolve the weight only when it can be used: a nil admitter queues
-	// nothing, and the weigher reads the request body to find the model.
+	// A nil admitter queues nothing, so the body is not read at all: only a
+	// real admission needs a weight.
 	if h.admitter == nil {
 		return func() {}, true
 	}
+	// The weight lives in the body, so the model must be read before the
+	// request can be queued. Ordering is deliberate here rather than incidental:
+	// accept the upload first, then peek, then acquire, then forward.
+	h.acceptUpload(w, r)
+
 	weight := h.weight(r)
 	if weight <= 0 {
 		return func() {}, true
@@ -134,11 +140,40 @@ func (h *Handler) admit(w http.ResponseWriter, r *http.Request) (release func(),
 	return release, true
 }
 
+// acceptUpload answers an Expect: 100-continue offer before the body is peeked.
+//
+// net/http would otherwise send the 100 itself on the first body read, at a
+// point the handler does not control. Sending it here makes the cost explicit:
+// slotgate promises the client exactly one upload, and the read that follows is
+// bounded by the weigher's peek bound, so the bytes held while the request
+// waits for a slot are capped. The alternative, queueing before reading, cannot
+// work because the body is what determines the weight. The unread remainder
+// stays in the socket, where the kernel applies backpressure, instead of in
+// slotgate's memory.
+func (h *Handler) acceptUpload(w http.ResponseWriter, r *http.Request) {
+	if !expectsContinue(r) {
+		return
+	}
+	// A 1xx response is informational: the handler keeps running afterwards.
+	w.WriteHeader(http.StatusContinue)
+}
+
+// expectsContinue reports whether the client offered to wait for a 100 before
+// uploading, case-insensitively as RFC 9110 requires.
+func expectsContinue(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Expect")), "100-continue")
+}
+
 // abort answers a request that was not admitted, typically because the client
 // disconnected while it waited. Header values are never logged: Authorization
 // is a secret.
 func (h *Handler) abort(w http.ResponseWriter, r *http.Request, err error) {
 	h.logger.Info("request not admitted", "method", r.Method, "path", r.URL.Path, "error", err)
+	// The body was peeked and its remainder deliberately not read, so the
+	// connection cannot be returned to a clean request boundary. Closing it
+	// after this response is the honest outcome; the alternative would be
+	// draining a body nobody is going to forward.
+	w.Header().Set("Connection", "close")
 	// A cancelled client cannot read the response, but writing it keeps the
 	// handler honest for genuine admission failures.
 	w.WriteHeader(http.StatusRequestTimeout)

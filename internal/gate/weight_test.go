@@ -2,6 +2,7 @@ package gate
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"slotgate/internal/config"
@@ -28,15 +30,18 @@ func resolvedTable(t *testing.T) config.Table {
 
 func TestWeight(t *testing.T) {
 	table := resolvedTable(t)
-	w := NewWeigher(table.Weight, nil)
 
-	large := strings.Repeat("x", 3*MaxPeek)
+	// Sizes stay small by setting the bound per row: the streaming scan is
+	// what is under test, not the default 32 MiB value.
+	overBound := strings.Repeat("x", 3*1024)
+	history := strings.Repeat("h", 256<<10)
 	tests := []struct {
-		name   string
-		method string
-		path   string
-		body   string
-		want   int64
+		name    string
+		method  string
+		path    string
+		body    string
+		maxPeek int
+		want    int64
 	}{
 		{
 			name:   "chat completions",
@@ -130,18 +135,29 @@ func TestWeight(t *testing.T) {
 			want:   0,
 		},
 		{
-			name:   "model first in a body above the cap",
+			name:    "model first in a body far above the peek bound",
+			method:  http.MethodPost,
+			path:    "/v1/chat/completions",
+			body:    `{"model":"glm-5.3:dev","input":"` + overBound + `"}`,
+			maxPeek: 1024,
+			want:    4,
+		},
+		{
+			// The reason for a streaming scan: a chat history larger than the
+			// old fixed prefix, with the model after it, still gets its weight.
+			name:   "large chat history with the model last",
 			method: http.MethodPost,
 			path:   "/v1/chat/completions",
-			body:   `{"model":"glm-5.3:dev","input":"` + large + `"}`,
+			body:   `{"messages":[{"role":"user","content":"` + history + `"}],"stream":true,"model":"glm-5.3:dev"}`,
 			want:   4,
 		},
 		{
-			name:   "model beyond the cap",
-			method: http.MethodPost,
-			path:   "/v1/chat/completions",
-			body:   `{"input":"` + large + `","model":"glm-5.3:dev"}`,
-			want:   0,
+			name:    "model beyond the peek bound",
+			method:  http.MethodPost,
+			path:    "/v1/chat/completions",
+			body:    `{"input":"` + overBound + `","model":"glm-5.3:dev"}`,
+			maxPeek: 1024,
+			want:    0,
 		},
 		{
 			name:   "GET bypasses the limiter",
@@ -153,6 +169,8 @@ func TestWeight(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			w := NewWeigher(table.Weight, nil)
+			w.MaxPeek = tc.maxPeek
 			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			if got := w.Weight(req); got != tc.want {
 				t.Errorf("Weight(%s %s) = %d, want %d", tc.method, tc.path, got, tc.want)
@@ -165,6 +183,76 @@ func TestWeight(t *testing.T) {
 				t.Errorf("restored body = %d bytes, want the received %d bytes", len(forwarded), len(tc.body))
 			}
 		})
+	}
+}
+
+// TestWeightWarnsOncePerThousandOnPeekBound keeps the downgrade visible without
+// a line per request: WARN on the first, then only every thousandth.
+func TestWeightWarnsOncePerThousandOnPeekBound(t *testing.T) {
+	var logged bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	w := NewWeigher(resolvedTable(t).Weight, logger)
+	w.MaxPeek = 64
+
+	body := `{"input":"` + strings.Repeat("x", 512) + `","model":"glm-5.3:dev"}`
+	for range 3 {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		if got := w.Weight(req); got != 0 {
+			t.Fatalf("Weight(over bound) = %d, want 0", got)
+		}
+	}
+	if got, want := strings.Count(logged.String(), "level=WARN"), 1; got != want {
+		t.Fatalf("WARN lines after 3 capped requests = %d, want %d: %q", got, want, logged.String())
+	}
+	if !strings.Contains(logged.String(), "not_queued_total=1") {
+		t.Errorf("warn line = %q, want the running count", logged.String())
+	}
+	if strings.Contains(logged.String(), "level=DEBUG") {
+		t.Errorf("log = %q, want no per-request DEBUG for the capped case", logged.String())
+	}
+}
+
+// Test100ContinueAnsweredBeforePeek pins the ordering: the client is told to
+// upload before the weigher reads, so the upload is a promised, bounded cost
+// instead of an implicit side effect of the first Read.
+func Test100ContinueAnsweredBeforePeek(t *testing.T) {
+	var peeked atomic.Bool
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.3:dev"}`))
+	req.Header.Set("Expect", "100-continue")
+	rec := httptest.NewRecorder()
+
+	h := New(Options{
+		Proxy:    okProxy(new(atomic.Int64)),
+		Admitter: &fakeAdmitter{},
+		Weight: func(*http.Request) int64 {
+			// The informational response must already be on the wire.
+			if got := rec.Code; got != http.StatusContinue {
+				t.Errorf("recorder code at peek = %d, want %d", got, http.StatusContinue)
+			}
+			peeked.Store(true)
+			return 4
+		},
+	})
+	h.ServeHTTP(rec, req)
+	if !peeked.Load() {
+		t.Fatal("weigh was never called")
+	}
+}
+
+// TestAbortClosesConnection covers the other half of the ordering contract: a
+// body that was peeked but not forwarded cannot leave a clean request boundary,
+// so the abort response asks for the connection to be closed.
+func TestAbortClosesConnection(t *testing.T) {
+	h := New(Options{
+		Proxy:    okProxy(new(atomic.Int64)),
+		Admitter: &fakeAdmitter{err: context.Canceled},
+		Weight:   func(*http.Request) int64 { return 4 },
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.3:dev"}`)))
+
+	if got, want := rec.Header().Get("Connection"), "close"; got != want {
+		t.Errorf("abort Connection = %q, want %q", got, want)
 	}
 }
 
@@ -205,14 +293,15 @@ func TestForwardedBodyIsIdentical(t *testing.T) {
 	}
 
 	table := resolvedTable(t)
-	weigher := NewWeigher(table.Weight, nil)
 	proxied := proxy.New(proxy.Config{Upstream: base})
 
-	large := strings.Repeat("y", 3*MaxPeek)
+	overBound := strings.Repeat("y", 3*1024)
+	history := strings.Repeat("h", 256<<10)
 	tests := []struct {
-		name string
-		body string
-		want []int64
+		name    string
+		body    string
+		maxPeek int
+		want    []int64
 	}{
 		{
 			name: "chat completions",
@@ -240,20 +329,30 @@ func TestForwardedBodyIsIdentical(t *testing.T) {
 			want: nil,
 		},
 		{
-			name: "model beyond the cap",
-			body: `{"input":"` + large + `","model":"glm-5.3:dev"}`,
-			want: nil,
+			name:    "model beyond the peek bound",
+			body:    `{"input":"` + overBound + `","model":"glm-5.3:dev"}`,
+			maxPeek: 1024,
+			want:    nil,
 		},
 		{
-			name: "body above the cap with the model first",
-			body: `{"model":"glm-5.3:dev","input":"` + large + `"}`,
+			name: "large body with the model first",
+			body: `{"model":"glm-5.3:dev","input":"` + history + `"}`,
+			want: []int64{4},
+		},
+		{
+			// The model sits past 256 KiB of history, which the old fixed
+			// prefix would have missed.
+			name: "large history with the model last",
+			body: `{"messages":[{"role":"user","content":"` + history + `"}],"model":"glm-5.3:dev"}`,
 			want: []int64{4},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			w := NewWeigher(table.Weight, nil)
+			w.MaxPeek = tc.maxPeek
 			admitter := &fakeAdmitter{}
-			h := New(Options{Proxy: proxied, Admitter: admitter, Weight: weigher.Weight})
+			h := New(Options{Proxy: proxied, Admitter: admitter, Weight: w.Weight})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
 			h.ServeHTTP(rec, req)

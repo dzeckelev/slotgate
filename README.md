@@ -74,13 +74,22 @@ of the queue's wait as `oldest_queued_ms`.
 ### Model extraction
 
 The weight is looked up by the top-level `model` field of the request's JSON body,
-and a model missing from the table uses `default_weight`. slotgate reads at most
-the first 64 KiB of a POST body to find that field, then replays the read bytes
-ahead of the untouched remainder, so the body forwarded upstream is byte-identical
-to the one received. A body above that cap whose model was not in the prefix, a body
-with no `model` field, and a non-JSON or empty body are all forwarded with weight 0:
-slotgate never rejects a body it does not understand. GETs, including `/v1/models`,
-bypass the limiter.
+and a model missing from the table uses `default_weight`. The body is scanned as a
+stream: the search stops as soon as it reaches the model field, so a chat history of
+any size does not stop a late `model` from being found, and the bytes read are replayed
+ahead of the untouched remainder, so the body forwarded upstream is byte-identical to
+the one received. A 32 MiB peek bound remains as a backstop; a body that overruns it
+before naming a model is forwarded with weight 0, and that downgrade is logged at
+`WARN` with a running count (first occurrence and every thousandth). A body with no
+`model` field, and a non-JSON or empty body, are forwarded with weight 0 too: slotgate
+never rejects a body it does not understand, and per-request detail is `DEBUG`.
+
+Because the weight comes from the body, a request is peeked before it is queued, and
+the ordering is deliberate: an `Expect: 100-continue` offer is accepted first, so the
+client uploads once, the peek that follows is bounded, and the unread remainder stays
+in the socket under kernel backpressure while the request waits for a slot. A request
+that is not admitted closes its connection rather than draining a body nobody will
+forward. GETs, including `/v1/models`, bypass the limiter.
 
 Env overrides (applied after the file):
 

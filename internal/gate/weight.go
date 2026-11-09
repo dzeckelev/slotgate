@@ -7,38 +7,54 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 )
 
-// MaxPeek bounds how much of a request body is read to find the top-level
-// model field. The read stops at the end of a shorter body, so a body whose
-// model appears early is still forwarded with no size limit at all.
+// MaxPeekDefault is the backstop bound on how much of a request body the
+// weigher reads. It is a backstop, not the normal path: the scan stops as soon
+// as the top-level model field is resolved, so a body that names its model near
+// the front is read only a few KiB deep however large it is.
 //
-// A body longer than MaxPeek with no model in the first MaxPeek bytes is
-// forwarded as weight 0 rather than rejected: slotgate must never refuse a
-// body it does not understand (RESEARCH.md section 4). The rest of that body
-// is streamed upstream unread, so the cap costs correctness nothing; it can
-// only leave a weight unknown.
-const MaxPeek = 64 << 10
+// The bound is deliberately far above real payloads, because a body that
+// overruns it gets weight 0 and therefore skips the weighted queue entirely:
+// capping too low would exempt exactly the traffic that needs throttling. Bodies
+// between 1 and 32 MiB still resolve, and the search stops at the model field
+// wherever it sits in that window.
+const MaxPeekDefault = 32 << 20
 
-// errPeek marks a failure reading the body prefix.
+// chunk is the first read size. Later reads double, so a body whose model is
+// late costs O(log n) rescans rather than one full re-parse per chunk.
+const chunk = 8 << 10
+
+// ErrCapped reports that the model was not found within Weigher.MaxPeek bytes.
+var ErrCapped = errors.New("model not found within the peek bound")
+
+// errPeek marks a failure reading the body.
 var errPeek = errors.New("read request body")
 
 // Weigher resolves a request's scaled slot weight from the model field of its
 // JSON body, using lookup for the resolved table (#2).
 //
-// The body is never buffered: the bytes read while searching are put back in
-// front of the remaining stream, so the upstream receives the body byte for
-// byte as the client sent it (RESEARCH.md section 4, section 10). Body content
-// is never logged and never rewritten.
+// Reading is bounded and replayable: at most MaxPeek bytes are read, and those
+// bytes are put back in front of the remaining stream, so the upstream receives
+// the body byte for byte as the client sent it (RESEARCH.md section 4,
+// section 10). Body content is never logged and never rewritten.
+//
+// A Weigher may be shared by concurrent requests.
 type Weigher struct {
-	// Lookup maps a client model name to its scaled weight. Requests without
-	// a model have weight 0, so Lookup is never called with "".
+	// Lookup maps a client model name to its scaled weight. Requests without a
+	// model have weight 0, so Lookup is never called with "".
 	Lookup func(model string) int64
-	// Logger records why a request was left at weight 0, at debug level. A
-	// nil Logger discards those reasons.
+	// Logger records failed lookups. A nil Logger discards them.
 	Logger *slog.Logger
-	// MaxPeek, when positive, overrides MaxPeek.
+	// MaxPeek, when positive, overrides MaxPeekDefault.
 	MaxPeek int
+
+	// capped counts requests left at weight 0 by the peek bound. It drives a
+	// WARN that is emitted on the first occurrence and then periodically: the
+	// downgrade is rare but consequential, so it must not be DEBUG-only and
+	// must not log once per request either.
+	capped atomic.Int64
 }
 
 // NewWeigher returns a Weigher that sizes requests through lookup.
@@ -47,8 +63,8 @@ func NewWeigher(lookup func(model string) int64, logger *slog.Logger) *Weigher {
 }
 
 // Weight implements the Options.Weight contract. GETs and HEADs have weight 0
-// and their bodies are not touched, so /v1/models and other reads always
-// bypass admission.
+// and their bodies are not touched, so /v1/models and other reads always bypass
+// admission.
 func (w *Weigher) Weight(r *http.Request) int64 {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
@@ -57,30 +73,54 @@ func (w *Weigher) Weight(r *http.Request) int64 {
 	if r.Body == nil || r.Body == http.NoBody {
 		return 0
 	}
-	model, err := peekModel(r, w.limit())
+	model, err := w.peekModel(r)
+	if errors.Is(err, ErrCapped) {
+		w.capWarning(r)
+		return 0
+	}
 	if err != nil {
-		w.debug(r, "model unreadable, not queueing", err)
+		w.log(r, slog.LevelDebug, "body unreadable, not queueing", err)
 		return 0
 	}
 	if model == "" {
-		w.debug(r, "no model in body, not queueing", nil)
+		// RESEARCH.md section 4: an unknown body shape is a safety valve,
+		// weight 0 and no queueing, never a rejection.
+		w.log(r, slog.LevelDebug, "no model in body, not queueing", nil)
 		return 0
 	}
 	return w.Lookup(model)
 }
 
-// limit is the effective peek cap, always positive so a bad setting cannot
+// limit is the effective peek bound, always positive so a bad setting cannot
 // make every body unsearchable.
 func (w *Weigher) limit() int {
 	if w.MaxPeek > 0 {
 		return w.MaxPeek
 	}
-	return MaxPeek
+	return MaxPeekDefault
 }
 
-// debug logs why a request was left at weight 0. Per-request detail is DEBUG
+// capWarning reports a request that overran the peek bound. The first and then
+// every thousandth occurrence logs at WARN with the running count, which keeps
+// the signal visible without a line per request.
+func (w *Weigher) capWarning(r *http.Request) {
+	if w.Logger == nil {
+		return
+	}
+	n := w.capped.Add(1)
+	if n != 1 && n%1000 != 0 {
+		return
+	}
+	w.Logger.Warn("model beyond peek bound, request not queued",
+		slog.String("method", r.Method),
+		slog.String("path", r.URL.Path),
+		slog.Int("peek_bytes", w.limit()),
+		slog.Int64("not_queued_total", n))
+}
+
+// log records why a request was left at weight 0. Per-request detail is DEBUG
 // (docs/go-style.md), and the line carries no header value and no body bytes.
-func (w *Weigher) debug(r *http.Request, msg string, err error) {
+func (w *Weigher) log(r *http.Request, level slog.Level, msg string, err error) {
 	if w.Logger == nil {
 		return
 	}
@@ -88,26 +128,58 @@ func (w *Weigher) debug(r *http.Request, msg string, err error) {
 	if err != nil {
 		args = append(args, slog.String("error", err.Error()))
 	}
-	w.Logger.Debug(msg, args...)
+	w.Logger.Log(r.Context(), level, msg, args...)
 }
 
-// peekModel returns the model named by the request body and restores the body
-// so it streams upstream unchanged. An empty model means the body is empty,
-// not JSON, has no top-level model, has a model that is not a non-empty
-// string, or has no model within limit bytes.
+// peekModel returns the model named by the request body, restoring the body so
+// it streams upstream unchanged. An empty model means the body has no top-level
+// model, or holds a model that is not a usable string. ErrCapped means the
+// model was not resolved within the peek bound.
 //
-// The restored body replays the prefix ahead of the untouched remainder, and
-// keeps the original Close. The caller forwards the body immediately, so the
-// prefix is read exactly once more from memory.
-func peekModel(r *http.Request, limit int) (string, error) {
-	head, err := io.ReadAll(io.LimitReader(r.Body, int64(limit)))
+// The scan is incremental and stops at the first resolved answer, so the cost
+// follows how deep the model field sits, not the payload size. Everything read
+// is replayed from memory ahead of the untouched remainder.
+func (w *Weigher) peekModel(r *http.Request) (string, error) {
+	limit := w.limit()
+	head := make([]byte, 0, min(limit, chunk))
+	buf := make([]byte, min(limit, chunk))
+	for {
+		if len(buf) > limit-len(head) {
+			buf = buf[:limit-len(head)]
+		}
+		if len(buf) == 0 {
+			w.restore(r, head)
+			return "", ErrCapped
+		}
+		n, err := r.Body.Read(buf)
+		head = append(head, buf[:n]...)
 
+		model, done := scanModel(head)
+		if done {
+			w.restore(r, head)
+			return model, nil
+		}
+		if err != nil {
+			w.restore(r, head)
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				// The body ended inside the JSON document, so it never named a
+				// usable model: forward it and do not queue.
+				return "", nil
+			}
+			return "", errors.Join(errPeek, err)
+		}
+		if len(head) == len(buf) && len(buf) < limit {
+			// Double the read size so a late model costs O(log n) rescans.
+			buf = make([]byte, min(2*len(buf), limit))
+		}
+	}
+}
+
+// restore puts head back in front of rest so the body reads exactly as it did
+// before the peek, and keeps the original Close.
+func (w *Weigher) restore(r *http.Request, head []byte) {
 	rest := r.Body
 	r.Body = &peekedBody{Reader: io.MultiReader(bytes.NewReader(head), rest), Closer: rest}
-	if err != nil {
-		return "", errors.Join(errPeek, err)
-	}
-	return topLevelModel(head), nil
 }
 
 // peekedBody is a request body whose prefix was read and is replayed ahead of
@@ -117,44 +189,56 @@ type peekedBody struct {
 	io.Closer
 }
 
-// topLevelModel returns the string value of the top-level "model" key in a
-// JSON body prefix. It returns "" when the prefix is not a JSON object, has no
-// model, or ends before the model value does.
+// scanModel looks for the top-level "model" key in head, which is a prefix of a
+// JSON body. It returns the model and whether the search is settled: settled
+// means a model was found, or the prefix proves there is no usable top-level
+// model.
 //
-// The standard decoder is used as a tokenizer, so the rules are JSON's, not a
-// hand-written parser's. Only members of the top level are examined; a model
-// nested inside another object is not a request model.
-func topLevelModel(head []byte) string {
+// The standard decoder does the tokenizing, so the rules are JSON's. Only
+// members of the top level are examined; a model nested in another object is
+// not a request model.
+func scanModel(head []byte) (model string, done bool) {
 	dec := json.NewDecoder(bytes.NewReader(head))
 	tok, err := dec.Token()
 	if err != nil {
-		return ""
+		return "", !truncated(err)
 	}
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return ""
+		return "", true
 	}
-	for dec.More() {
+	for {
 		tok, err := dec.Token()
 		if err != nil {
-			return ""
+			// Only a prefix that ends inside the object leaves the search open;
+			// malformed JSON settles it as having no model.
+			return "", !truncated(err)
+		}
+		if delim, ok := tok.(json.Delim); ok && delim == '}' {
+			return "", true // the top-level object ended without a model
 		}
 		key, ok := tok.(string)
 		if !ok {
-			return ""
+			return "", true
 		}
 		if key == "model" {
-			var model string
-			if err := dec.Decode(&model); err != nil {
-				return ""
+			var value string
+			if err := dec.Decode(&value); err != nil {
+				// A non-string model (null, number, object) carries no weight.
+				return "", !truncated(err)
 			}
-			return model
+			return value, true
 		}
 		var skip json.RawMessage
 		if err := dec.Decode(&skip); err != nil {
-			// Malformed, truncated before the model, or a key whose value the
-			// prefix cannot contain: no model is known.
-			return ""
+			// The sibling value runs past the prefix; read further to reach a
+			// later model key, unless the prefix is simply malformed.
+			return "", !truncated(err)
 		}
 	}
-	return ""
+}
+
+// truncated reports whether err means the input ended inside a JSON value
+// rather than being invalid.
+func truncated(err error) bool {
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
 }
