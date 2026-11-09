@@ -78,7 +78,7 @@ func run(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	handler := newHandler(upstream, table, logger, pool, cfg.Starts, holdWarn(cfg))
+	handler := newHandler(upstream, table, logger, pool, cfg.Starts, holdWarn(cfg), cfg.Retry)
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -159,10 +159,21 @@ func newLogger(cfg config.Log, w io.Writer) *slog.Logger {
 // (section 5.1). The request weight comes from the model in the body against
 // the resolved table (#7).
 //
+// One calibration value is shared by /slots and /v1, so the report shows both
+// the provider's last slots_in_use and how many 429s the retries absorbed
+// (RESEARCH.md sections 5.5 and 8).
+//
 // Neither /healthz nor /slots is admitted, so both answer while the budget is
 // saturated (RESEARCH.md section 8).
-func newHandler(upstream *url.URL, table config.Table, logger *slog.Logger, pool *limiter.Pool, starts config.Starts, holdWarnAfter time.Duration) http.Handler {
-	proxied := proxy.New(proxy.Config{Upstream: upstream, Logger: logger})
+func newHandler(upstream *url.URL, table config.Table, logger *slog.Logger, pool *limiter.Pool, starts config.Starts, holdWarnAfter time.Duration, retry config.Retry) http.Handler {
+	return newHandlerWithTransport(upstream, nil, table, logger, pool, starts, holdWarnAfter, retry)
+}
+
+// newHandlerWithTransport is newHandler with the RoundTripper made explicit, so
+// a test can point the proxy at the upstream double's in-memory client instead
+// of the real network.
+func newHandlerWithTransport(upstream *url.URL, transport http.RoundTripper, table config.Table, logger *slog.Logger, pool *limiter.Pool, starts config.Starts, holdWarnAfter time.Duration, retry config.Retry) http.Handler {
+	proxied := proxy.New(proxy.Config{Upstream: upstream, Logger: logger, Transport: transport})
 	weigher := gate.NewWeigher(table.Weight, logger)
 	bucket, err := limiter.New(starts.PerMinute, starts.Burst)
 	if err != nil {
@@ -170,20 +181,36 @@ func newHandler(upstream *url.URL, table config.Table, logger *slog.Logger, pool
 		panic(err)
 	}
 	admitter := limiter.NewGate(bucket, pool)
+	calibration := gate.NewCalibration(logger, pool)
+	retryPolicy := gate.Retry{
+		Attempts:  retry.Attempts,
+		BaseDelay: time.Duration(retry.BaseDelayMS) * time.Millisecond,
+		MaxDelay:  time.Duration(retry.MaxDelayMS) * time.Millisecond,
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, "ok")
 	})
 	mux.Handle("/slots", gate.New(gate.Options{
-		Proxy:    proxied,
-		Logger:   logger,
-		Admitter: admitter,
-		Budget:   pool,
-		Resolve:  weigher.Resolve,
-		HoldWarn: holdWarnAfter,
+		Proxy:       proxied,
+		Logger:      logger,
+		Admitter:    admitter,
+		Budget:      pool,
+		Calibration: calibration,
+		Resolve:     weigher.Resolve,
+		HoldWarn:    holdWarnAfter,
 	}))
 	// Never log headers: the Authorization value is a secret slotgate must not see.
-	mux.Handle("/v1/", gate.New(gate.Options{Proxy: proxied, Logger: logger, Admitter: admitter, Resolve: weigher.Resolve, HoldWarn: holdWarnAfter}))
+	mux.Handle("/v1/", gate.New(gate.Options{
+		Proxy:       proxied,
+		Logger:      logger,
+		Admitter:    admitter,
+		Budget:      pool,
+		Calibration: calibration,
+		Resolve:     weigher.Resolve,
+		HoldWarn:    holdWarnAfter,
+		Retry:       retryPolicy,
+	}))
 	return mux
 }

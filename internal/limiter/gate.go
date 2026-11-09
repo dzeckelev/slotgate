@@ -18,6 +18,7 @@ type Gate struct {
 // weightedSlots is the slice of the weighted slot budget the gate needs. The
 // consumer declares it, so the pool package exports no interface.
 type weightedSlots interface {
+	Acquire(ctx context.Context, weight int64) error
 	AcquireWith(ctx context.Context, weight int64, priority Priority) error
 	Release(weight int64)
 }
@@ -51,6 +52,21 @@ func (g *Gate) Acquire(ctx context.Context, weight int64, priority Priority) (re
 	}
 	waited = time.Since(start)
 	return func() { g.slots.Release(weight) }, waited, nil
+}
+
+// Reacquire takes weight slots again for a retry, without a second start token.
+//
+// A retry is a continuation of a request that already consumed its start budget
+// (RESEARCH.md sections 5.4 and 5.5): charging the start bucket again would make
+// internal retries shrink the effective request-start rate. The returned release
+// hands the slots back and must be called exactly once.
+//
+// Cancelling ctx aborts the wait with no capacity held.
+func (g *Gate) Reacquire(ctx context.Context, weight int64) (func(), error) {
+	if err := g.slots.Acquire(ctx, weight); err != nil {
+		return nil, fmt.Errorf("reacquire %d slot: %w", weight, err)
+	}
+	return func() { g.slots.Release(weight) }, nil
 }
 
 // Refresh consumes the provider's rate-limit headers from an upstream response.

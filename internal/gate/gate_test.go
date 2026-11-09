@@ -61,6 +61,20 @@ func (f *fakeAdmitter) admittedPriorities() []limiter.Priority {
 	return append([]limiter.Priority(nil), f.priorities...)
 }
 
+// Reacquire is the slot-only re-admission a retry makes after a backoff. It
+// records the weight like Acquire does, so a test can see the slot given back
+// and taken again.
+func (f *fakeAdmitter) Reacquire(ctx context.Context, weight int64) (func(), error) {
+	f.mu.Lock()
+	f.weights = append(f.weights, weight)
+	f.priorities = append(f.priorities, limiter.PriorityPrimary)
+	f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	return func() { f.released.Add(1) }, nil
+}
+
 // okProxy answers 200 and counts calls.
 func okProxy(calls *atomic.Int64) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -295,6 +309,10 @@ type recordingSlots struct {
 	mu       sync.Mutex
 	got      []int64
 	releases []int64
+}
+
+func (r *recordingSlots) Acquire(ctx context.Context, weight int64) error {
+	return r.AcquireWith(ctx, weight, limiter.PriorityPrimary)
 }
 
 func (r *recordingSlots) AcquireWith(ctx context.Context, weight int64, _ limiter.Priority) error {

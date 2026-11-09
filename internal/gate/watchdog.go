@@ -151,15 +151,15 @@ func (w *watchdog) warned() int64 {
 	return w.expired
 }
 
-// serveProxy runs the proxy under the watchdog and answers a panic with 502
-// after upstream may have been contacted, so a fault in the proxy path is a
+// serveProxy runs the proxy call under the watchdog and answers a panic with
+// 502 after upstream may have been contacted, so a fault in the proxy path is a
 // failed request rather than a leaked slot or a dropped connection.
 //
 // The 502 is written whenever no final status has gone out. An informational 1xx
 // does not count as one: net/http sends it immediately and leaves the status
 // unset, so a 100 already answered on w (acceptUpload) is followed by the 502 and
 // the client receives both.
-func (h *Handler) serveProxy(w http.ResponseWriter, r *http.Request, rec *recorder) {
+func (h *Handler) serveProxy(r *http.Request, rec *recorder, call func()) {
 	defer func() {
 		p := recover()
 		if p == nil {
@@ -179,7 +179,7 @@ func (h *Handler) serveProxy(w http.ResponseWriter, r *http.Request, rec *record
 			rec.WriteHeader(http.StatusBadGateway)
 		}
 	}()
-	h.proxy.ServeHTTP(rec, r)
+	call()
 }
 
 // panicValue renders a recovered value for the log line.

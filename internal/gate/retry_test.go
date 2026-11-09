@@ -1,0 +1,725 @@
+package gate
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"slotgate/internal/limiter"
+	"slotgate/internal/proxy"
+	"slotgate/internal/upstreamtest"
+)
+
+// retryUpstream was removed; each test builds its own handler.
+
+// do runs one chat completion through h and returns the recorded response. The
+// body is read and closed so the request's slot is released like a real client.
+func do(t *testing.T, h http.Handler, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// recordingBudget is a Budget whose view the test sets, so a calibration
+// warning can be produced on demand.
+type recordingBudget struct {
+	capacity, inUse int64
+}
+
+func (b recordingBudget) Capacity() int64           { return b.capacity }
+func (b recordingBudget) InUse() int64              { return b.inUse }
+func (b recordingBudget) Waiting() int64            { return 0 }
+func (b recordingBudget) OldestWait() time.Duration { return 0 }
+
+// captureLogger returns a logger that keeps its records, for the tests that
+// assert on a log message.
+func captureLogger() (*slog.Logger, *lockedBuffer) {
+	buf := &lockedBuffer{}
+	return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelInfo})), buf
+}
+
+// lockedBuffer is a bytes.Buffer safe for the log handler's concurrent writes.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestRetryAbsorbsOne429 pins the acceptance case from issue #8: an injected 429
+// followed by a 200 reaches the client as a 200, in two attempts, and the
+// client never sees the 429.
+func TestRetryAbsorbsOne429(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logger, logs := captureLogger()
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{{
+				Status: http.StatusTooManyRequests,
+				Body:   upstreamtest.FailureBody(5, 1, 2, "interactive", 1),
+			}},
+		})
+
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: logger,
+			Retry:  Retry{Attempts: 3, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d; body %q", rec.Code, http.StatusOK, rec.Body.String())
+		}
+		if got := rec.Header().Get("Retry-After"); got != "" {
+			t.Errorf("client saw the absorbed 429's Retry-After %q", got)
+		}
+		if got := rec.Header().Get(upstreamtest.HeaderFirstChunk); got == "" {
+			t.Errorf("success response headers missing from the client response: %v", rec.Header())
+		}
+		if got := len(u.Events()); got != 2 {
+			t.Fatalf("upstream attempts = %d, want 2", got)
+		}
+		if got := u.Events()[0].Status; got != http.StatusTooManyRequests {
+			t.Errorf("first attempt status = %d, want %d", got, http.StatusTooManyRequests)
+		}
+		if !strings.Contains(logs.String(), "attempts=2") {
+			t.Errorf("request log has no attempts=2:\n%s", logs.String())
+		}
+	})
+}
+
+// TestRetryHonoursRetryAfter pins the second acceptance case: the wait honours
+// Retry-After, and the slot is given back for the whole wait and taken again
+// after it.
+func TestRetryHonoursRetryAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool, err := limiter.NewPool(2) // capacity 2: one weight-1 request
+		if err != nil {
+			t.Fatalf("NewPool: %v", err)
+		}
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:   2,
+			Weights: map[string]float64{"glm-5.3:dev": 2},
+			Chunks:  1,
+			Faults:  []upstreamtest.Fault{{Status: http.StatusTooManyRequests, RetryAfter: 2 * time.Second}},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:    proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger:   slog.New(slog.DiscardHandler),
+			Admitter: limiter.NewGate(newBucket(t), pool),
+			Budget:   pool,
+			Resolve:  modelWeight("glm-5.3:dev", 2),
+			// A one-nanosecond backoff, so only Retry-After can hold the retry.
+			Retry: Retry{Attempts: 3, BaseDelay: time.Nanosecond, Jitter: func() float64 { return 0 }},
+		})
+
+		type result struct {
+			rec  *httptest.ResponseRecorder
+			took time.Duration
+		}
+		done := make(chan result, 1)
+		start := time.Now()
+		go func() {
+			rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+			done <- result{rec: rec, took: time.Since(start)}
+		}()
+
+		// The 429 must be answered before the retry is attempted.
+		synctest.Wait()
+		if got := len(u.Events()); got != 1 {
+			t.Fatalf("attempts before the backoff elapsed = %d, want 1", got)
+		}
+		if got := pool.InUse(); got != 0 {
+			t.Fatalf("slots held while waiting to retry = %d, want 0", got)
+		}
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := pool.InUse(); got != 0 {
+			t.Fatalf("slots held after 1s of a 2s Retry-After = %d, want 0", got)
+		}
+		if got := len(u.Events()); got != 1 {
+			t.Fatalf("attempts after 1s = %d, want 1", got)
+		}
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		got := <-done
+		if got.rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d; body %q", got.rec.Code, http.StatusOK, got.rec.Body.String())
+		}
+		if got.took < 2*time.Second {
+			t.Errorf("retry returned after %v, want at least the 2s Retry-After", got.took)
+		}
+		if n := len(u.Events()); n != 2 {
+			t.Errorf("upstream attempts = %d, want 2", n)
+		}
+		// The slot was released for the retry's response, too.
+		if got := pool.InUse(); got != 0 {
+			t.Errorf("slots held after the response = %d, want 0", got)
+		}
+	})
+}
+
+// newBucket returns the documented-default start bucket for the limiter tests.
+func newBucket(t *testing.T) *limiter.Bucket {
+	t.Helper()
+	b, err := limiter.New(1000, 1000)
+	if err != nil {
+		t.Fatalf("limiter.New: %v", err)
+	}
+	return b
+}
+
+// TestRetryExhaustedIsSingleError pins the third acceptance case: a request that
+// fails every attempt gets one response, whose body names the attempt count.
+func TestRetryExhaustedIsSingleError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{
+				{Status: http.StatusServiceUnavailable},
+				{Status: http.StatusServiceUnavailable},
+				{Status: http.StatusServiceUnavailable},
+			},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 3, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("client status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+		}
+		var payload struct {
+			Error struct {
+				Type     string `json:"type"`
+				Attempts int    `json:"attempts"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("client body is not the documented JSON error: %v; body %q", err, rec.Body.String())
+		}
+		if payload.Error.Type != "slotgate_retries_exhausted" {
+			t.Errorf("error type = %q, want slotgate_retries_exhausted", payload.Error.Type)
+		}
+		if payload.Error.Attempts != 3 {
+			t.Errorf("error attempts = %d, want 3", payload.Error.Attempts)
+		}
+		if n := len(u.Events()); n != 3 {
+			t.Errorf("upstream attempts = %d, want 3", n)
+		}
+	})
+}
+
+// TestRetryForwardsClientErrors checks the statuses RESEARCH.md section 5.5
+// leaves alone: they describe the request, so they are forwarded with no retry.
+func TestRetryForwardsClientErrors(t *testing.T) {
+	tests := []int{
+		http.StatusBadRequest,
+		http.StatusPaymentRequired,
+		http.StatusForbidden,
+		http.StatusNotFound,
+	}
+	for _, status := range tests {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				u := upstreamtest.New(t, upstreamtest.Options{
+					Limit:  5,
+					Chunks: 1,
+					Faults: []upstreamtest.Fault{{Status: status, Body: "upstream said no"}},
+				})
+				base, err := url.Parse(u.URL())
+				if err != nil {
+					t.Fatalf("parse upstream URL: %v", err)
+				}
+				h := New(Options{
+					Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+					Logger: slog.New(slog.DiscardHandler),
+					Retry:  Retry{Attempts: 3, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+				})
+
+				rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+				if rec.Code != status {
+					t.Fatalf("client status = %d, want %d", rec.Code, status)
+				}
+				if got := rec.Body.String(); got != "upstream said no" {
+					t.Errorf("client body = %q, want the upstream body verbatim", got)
+				}
+				if n := len(u.Events()); n != 1 {
+					t.Errorf("upstream attempts = %d, want 1: a %d must not be retried", n, status)
+				}
+			})
+		})
+	}
+}
+
+// failingBody yields one chunk of bytes and then fails, which is what a provider
+// whose stream dies mid-response looks like to the proxy.
+type failingBody struct{ done bool }
+
+func (b *failingBody) Read(p []byte) (int, error) {
+	if b.done {
+		return 0, errors.New("upstream aborted mid-stream")
+	}
+	b.done = true
+	return copy(p, "data: partial\n\n"), nil
+}
+
+func (b *failingBody) Close() error { return nil }
+
+// roundTripFunc lets a test answer a request without a server.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestRetryDoesNotRetryAfterStreaming pins the hard constraint from RESEARCH.md
+// section 5.5: once response bytes have reached the client the attempt is
+// committed, so a failure later in the same response is not retried.
+func TestRetryDoesNotRetryAfterStreaming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int64
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:          &failingBody{},
+				ContentLength: -1,
+				Request:       r,
+			}, nil
+		})
+		base, err := url.Parse("http://upstream.invalid")
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 3, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if got := rec.Body.String(); got != "data: partial\n\n" {
+			t.Errorf("client body = %q, want the streamed prefix verbatim", got)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Errorf("upstream attempts = %d, want 1: a streamed response must not be retried", got)
+		}
+	})
+}
+
+// TestAttemptWriterStopsBeingRetryable pins the writer's own rule: the first
+// body byte commits the attempt.
+func TestAttemptWriterStopsBeingRetryable(t *testing.T) {
+	rec := httptest.NewRecorder()
+	aw := newAttemptWriter(rec)
+	aw.WriteHeader(http.StatusOK)
+	if !aw.committed {
+		t.Fatal("a non-retryable status did not commit the attempt")
+	}
+	if aw.retryable() {
+		t.Error("a committed 200 reports retryable")
+	}
+	if _, err := aw.Write([]byte("x")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if aw.retryable() {
+		t.Error("an attempt with a written body reports retryable")
+	}
+	if got := rec.Body.String(); got != "x" {
+		t.Errorf("client body = %q, want %q", got, "x")
+	}
+}
+
+// TestAttemptWriterSwallowsRetryableStatus pins the other half: a retryable
+// failure reaches neither the client nor its headers.
+func TestAttemptWriterSwallowsRetryableStatus(t *testing.T) {
+	rec := httptest.NewRecorder()
+	aw := newAttemptWriter(rec)
+	aw.Header().Set("Retry-After", "2")
+	aw.WriteHeader(http.StatusTooManyRequests)
+	if _, err := aw.Write([]byte(`{"error":{"limit":5,"slots_requested":1,"slots_in_use":4}}`)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if !aw.retryable() {
+		t.Fatal("a swallowed 429 does not report retryable")
+	}
+	if got := rec.Header().Get("Retry-After"); got != "" {
+		t.Errorf("client saw the swallowed attempt's header %q", got)
+	}
+	if got := rec.Body.String(); got != "" {
+		t.Errorf("client body = %q, want nothing", got)
+	}
+	report, ok := parseProviderReport(aw.body.Bytes())
+	if !ok {
+		t.Fatalf("swallowed 429 body was not kept for calibration: %q", aw.body.String())
+	}
+	if report.SlotsInUse != 4 {
+		t.Errorf("kept slots_in_use = %v, want 4", report.SlotsInUse)
+	}
+	if got, ok := retryAfter(aw.Header(), time.Now()); !ok || got != 2*time.Second {
+		t.Errorf("retryAfter on the attempt headers = %v, %v; want 2s, true", got, ok)
+	}
+}
+
+// TestRetryDelayTable pins the exponential backoff, its cap and the jitter
+// window, which the timing tests would otherwise not distinguish.
+func TestRetryDelayTable(t *testing.T) {
+	tests := []struct {
+		name  string
+		retry Retry
+		n     int
+		low   time.Duration
+		high  time.Duration
+	}{
+		{name: "first retry", retry: Retry{BaseDelay: 800 * time.Millisecond}, n: 1, low: 400 * time.Millisecond, high: 800 * time.Millisecond},
+		{name: "second retry doubles", retry: Retry{BaseDelay: 800 * time.Millisecond}, n: 2, low: 800 * time.Millisecond, high: 1600 * time.Millisecond},
+		{name: "third retry doubles again", retry: Retry{BaseDelay: 800 * time.Millisecond}, n: 3, low: 1600 * time.Millisecond, high: 3200 * time.Millisecond},
+		{name: "cap applies", retry: Retry{BaseDelay: 800 * time.Millisecond, MaxDelay: time.Second}, n: 5, low: 500 * time.Millisecond, high: time.Second},
+		{name: "no base delay", retry: Retry{}, n: 1, low: 0, high: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, f := range []float64{0, 0.5, 0.999} {
+				tc.retry.Jitter = func() float64 { return f }
+				got := tc.retry.delay(tc.n)
+				if got < tc.low || got > tc.high {
+					t.Errorf("delay(%d) with jitter %v = %v, want within [%v, %v]", tc.n, f, got, tc.low, tc.high)
+				}
+			}
+		})
+	}
+}
+
+// TestRetryAfterTable pins both forms of Retry-After, the past-date and
+// malformed cases, and a negative delay.
+func TestRetryAfterTable(t *testing.T) {
+	now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name   string
+		value  string
+		want   time.Duration
+		wantOK bool
+	}{
+		{name: "absent", value: "", want: 0, wantOK: false},
+		{name: "seconds", value: "2", want: 2 * time.Second, wantOK: true},
+		{name: "zero seconds", value: "0", want: 0, wantOK: true},
+		{name: "negative seconds", value: "-1", want: 0, wantOK: false},
+		{name: "garbage", value: "soon", want: 0, wantOK: false},
+		{name: "future date", value: now.Add(90 * time.Second).Format(http.TimeFormat), want: 90 * time.Second, wantOK: true},
+		{name: "past date", value: now.Add(-time.Minute).Format(http.TimeFormat), want: 0, wantOK: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{}
+			if tc.value != "" {
+				h.Set("Retry-After", tc.value)
+			}
+			got, ok := retryAfter(h, now)
+			if ok != tc.wantOK {
+				t.Fatalf("retryAfter(%q) ok = %v, want %v", tc.value, ok, tc.wantOK)
+			}
+			if got != tc.want {
+				t.Errorf("retryAfter(%q) = %v, want %v", tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRetryStatusIsTheProviderFailureSet pins which statuses the retry engine
+// treats as transient.
+func TestRetryStatusIsTheProviderFailureSet(t *testing.T) {
+	retried := map[int]bool{
+		http.StatusTooManyRequests:     true,
+		http.StatusInternalServerError: true,
+		http.StatusBadGateway:          true,
+		http.StatusServiceUnavailable:  true,
+		http.StatusGatewayTimeout:      true,
+		http.StatusBadRequest:          false,
+		http.StatusPaymentRequired:     false,
+		http.StatusForbidden:           false,
+		http.StatusNotFound:            false,
+		http.StatusOK:                  false,
+		http.StatusCreated:             false,
+	}
+	for status, want := range retried {
+		if got := retryStatus(status); got != want {
+			t.Errorf("retryStatus(%d) = %v, want %v", status, got, want)
+		}
+	}
+}
+
+// TestParseProviderReport pins the calibration parse, including the bodies that
+// carry no slot signal at all.
+func TestParseProviderReport(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		wantOK    bool
+		limit     float64
+		requested float64
+		inUse     float64
+	}{
+		{
+			name:      "documented body",
+			body:      `{"error":{"message":"too many","type":"concurrency_limit_exceeded","code":"concurrency_limit_exceeded","limit":5,"slots_requested":2,"slots_in_use":5}}`,
+			wantOK:    true,
+			limit:     5,
+			requested: 2,
+			inUse:     5,
+		},
+		{name: "empty", body: "", wantOK: false},
+		{name: "not json", body: "429 too many requests", wantOK: false},
+		{name: "json without slot fields", body: `{"error":{"message":"nope"}}`, wantOK: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			report, ok := parseProviderReport([]byte(tc.body))
+			if ok != tc.wantOK {
+				t.Fatalf("parseProviderReport ok = %v, want %v", ok, tc.wantOK)
+			}
+			if !ok {
+				return
+			}
+			if report.Limit != tc.limit || report.SlotsRequested != tc.requested || report.SlotsInUse != tc.inUse {
+				t.Errorf("report = %+v, want limit %v requested %v in use %v", report, tc.limit, tc.requested, tc.inUse)
+			}
+		})
+	}
+}
+
+// TestCalibrationWarnsWhenProviderDisagrees pins the calibration warning: a 429
+// whose numbers disagree with the local budget is logged as a WARNING, and the
+// /slots counters still move.
+func TestCalibrationWarnsWhenProviderDisagrees(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logger, logs := captureLogger()
+		// Local view: capacity 2.5 slots, 0 in use (both scaled by 2 in the
+		// pool, so a budget of 5 reads as 2.5 provider slots).
+		cal := NewCalibration(logger, recordingBudget{capacity: 5, inUse: 0})
+
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  2,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{{Status: http.StatusTooManyRequests}},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:       proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger:      slog.New(slog.DiscardHandler),
+			Calibration: cal,
+			Retry:       Retry{Attempts: 2, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if got := cal.Absorbed429(); got != 1 {
+			t.Errorf("Absorbed429 = %d, want 1", got)
+		}
+		if got := cal.ProviderSlotsInUse(); got != 0 {
+			t.Errorf("ProviderSlotsInUse = %d, want 0: the slot-free 429 reported none in use", got)
+		}
+		if !strings.Contains(logs.String(), "level=WARN") {
+			t.Errorf("no calibration WARNING logged:\n%s", logs.String())
+		}
+		if !strings.Contains(logs.String(), "provider_limit=2") {
+			t.Errorf("calibration warning has no provider numbers:\n%s", logs.String())
+		}
+	})
+}
+
+// TestCalibrationSilentWhenProviderAgrees keeps a matching 429 body quiet: the
+// warning is about drift, and a correct local view must not produce one.
+func TestCalibrationSilentWhenProviderAgrees(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logger, logs := captureLogger()
+		// Provider reports limit 5, 0 in use; a budget of 10 scaled reads as
+		// limit 5, 0 in use.
+		cal := NewCalibration(logger, recordingBudget{capacity: 10, inUse: 0})
+
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{{Status: http.StatusTooManyRequests}},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:       proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger:      slog.New(slog.DiscardHandler),
+			Calibration: cal,
+			Retry:       Retry{Attempts: 2, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if got := logs.String(); strings.Contains(got, "level=WARN") {
+			t.Errorf("a matching provider report logged a warning:\n%s", got)
+		}
+		if got := cal.Absorbed429(); got != 1 {
+			t.Errorf("Absorbed429 = %d, want 1", got)
+		}
+	})
+}
+
+// TestRetryReplaysRequestBody checks that every attempt sends the same bytes,
+// which is what a buffered body buys.
+func TestRetryReplaysRequestBody(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var bodies []string
+		var mu sync.Mutex
+		calls := 0
+		upstream := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			data, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			calls++
+			bodies = append(bodies, string(data))
+			first := calls == 1
+			mu.Unlock()
+			if first {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+		// The in-memory server sets URL when its client first starts.
+		transport := upstream.Client().Transport
+		base, err := url.Parse(upstream.URL)
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 2, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		body := `{"model":"glm-5.3:dev","messages":[{"role":"user","content":"hello"}]}`
+		rec := do(t, h, body)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if len(bodies) != 2 {
+			t.Fatalf("upstream attempts = %d, want 2", len(bodies))
+		}
+		for i, got := range bodies {
+			if got != body {
+				t.Errorf("attempt %d body = %q, want %q", i+1, got, body)
+			}
+		}
+	})
+}
+
+// TestRetryDisabledStreamsBodyOnce keeps the no-retry path identical to the
+// pass-through proxy: one attempt, the upstream response forwarded.
+func TestRetryDisabledStreamsBodyOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 2,
+			Faults: []upstreamtest.Fault{{Status: http.StatusTooManyRequests}},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("client status = %d, want %d", rec.Code, http.StatusTooManyRequests)
+		}
+		if n := len(u.Events()); n != 1 {
+			t.Errorf("upstream attempts = %d, want 1", n)
+		}
+	})
+}
+
+// TestSlotLeaseGivesBackAndTakesAgain checks the lease directly: releasing twice
+// is a no-op, and a re-acquire after a release takes the slot once more.
+func TestSlotLeaseGivesBackAndTakesAgain(t *testing.T) {
+	var released, acquired int
+	lease := newSlotLease(2,
+		func() { released++ },
+		func(ctx context.Context, weight int64) (func(), error) {
+			acquired++
+			return func() { released++ }, nil
+		})
+
+	lease.releaseSlot()
+	lease.releaseSlot()
+	if released != 1 {
+		t.Errorf("releases after two releaseSlot calls = %d, want 1", released)
+	}
+	if err := lease.acquireSlot(context.Background()); err != nil {
+		t.Fatalf("acquireSlot: %v", err)
+	}
+	if acquired != 1 {
+		t.Errorf("re-acquires = %d, want 1", acquired)
+	}
+	lease.releaseSlot()
+	if released != 2 {
+		t.Errorf("releases after releaseSlot = %d, want 2", released)
+	}
+}

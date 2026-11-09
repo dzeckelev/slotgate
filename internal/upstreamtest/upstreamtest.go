@@ -26,7 +26,10 @@
 // Admission happens inside the handler, when the request body has been read,
 // so an upstream that is still connecting holds no slot and a request is never
 // charged twice. Faults are consumed before the slot check, so an injected 429
-// does not depend on the ledger.
+// does not depend on the ledger; a 5xx fault is served only for a request the
+// slot rule admits, because that is what the provider does under burst: a
+// request is charged and then fails, and the slot is free again once the fault
+// has been written.
 //
 // # Streaming
 //
@@ -132,10 +135,15 @@ type Options struct {
 	Hold <-chan struct{}
 	// Started, when not nil, receives once for every request whose slot has
 	// just been charged, before Hold and Delay apply. A rejected request or a
-	// consumed fault does not signal, because it never takes a slot. The
-	// channel must have room for every request the test starts, or the handler
-	// blocks on the send.
+	// 429 fault does not signal, because it never takes a slot. The channel
+	// must have room for every request the test starts, or the handler blocks
+	// on the send.
 	Started chan<- struct{}
+	// Charged, when not nil, receives once for every request the slot rule
+	// admitted, before Faults are consulted: a 5xx fault is charged like any
+	// other admitted request. The channel must have room for every request the
+	// test starts, or the handler blocks on the send.
+	Charged chan<- struct{}
 	// Faults are consumed one per request, in order, before the slot check.
 	Faults []Fault
 	// ServiceMode is reported in the 429 body and the success headers. Empty
@@ -347,6 +355,7 @@ type behaviour struct {
 	mode          string
 	hold          <-chan struct{}
 	started       chan<- struct{}
+	charged       chan<- struct{}
 
 	mu        sync.Mutex
 	faults    []Fault
@@ -371,6 +380,7 @@ func newBehaviour(opts Options) *behaviour {
 		mode:          defaultString(opts.ServiceMode, DefaultServiceMode),
 		hold:          opts.Hold,
 		started:       opts.Started,
+		charged:       opts.Charged,
 		faults:        slices.Clone(opts.Faults),
 	}
 	return b
@@ -447,16 +457,32 @@ func (b *behaviour) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ev.Weight = b.weight(ev.Model)
 
-	if fault, ok := b.nextFault(); ok {
+	// A 429 fault stands in for the provider rejecting a request it never
+	// charged, so it is consumed before the slot rule. Anything else is an
+	// answer to a request the provider did admit.
+	fault, hasFault := b.nextFault()
+	if hasFault && fault.Status == http.StatusTooManyRequests {
 		b.serveFault(w, ev, fault)
 		return
 	}
 	if !b.acquire(ev.Weight) {
+		if hasFault {
+			// The slot rule answers first, as it does at the provider: the
+			// fault stays queued for the next request.
+			b.requeue(fault)
+		}
 		b.serveRejection(w, ev)
 		return
 	}
+	if b.charged != nil {
+		b.charged <- struct{}{}
+	}
 	defer b.release(ev.Weight)
 
+	if hasFault {
+		b.serveFault(w, ev, fault)
+		return
+	}
 	if b.started != nil {
 		b.started <- struct{}{}
 	}
@@ -544,8 +570,10 @@ func sseChunk(i, total int) string {
 	return fmt.Sprintf("event: content_block_delta\ndata: {\"i\":%d,\"of\":%d,\"payload\":%q}\n\n", i, total, SSEPayload(i))
 }
 
-// serveFault answers with an injected failure. It holds no slot: the fault
-// stands in for the provider's answer, not for a streamed response.
+// serveFault answers with an injected failure. A 429 holds no slot: the fault
+// stands in for the provider's rejection. Any other status is an answer to an
+// admitted request, so its slot is held for the fault's own write and given back
+// where the caller acquired it.
 func (b *behaviour) serveFault(w http.ResponseWriter, ev Event, f Fault) {
 	inUse, hits := b.occupancy()
 	body := f.Body
@@ -674,6 +702,13 @@ func (b *behaviour) nextFault() (Fault, bool) {
 	f := b.faults[0]
 	b.faults = b.faults[1:]
 	return f, true
+}
+
+// requeue puts an unconsumed fault back at the head of the script.
+func (b *behaviour) requeue(f Fault) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.faults = append([]Fault{f}, b.faults...)
 }
 
 func (b *behaviour) setFaults(faults []Fault) {

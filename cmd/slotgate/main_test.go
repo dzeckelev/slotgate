@@ -20,6 +20,7 @@ import (
 	"slotgate/internal/config"
 	"slotgate/internal/gate"
 	"slotgate/internal/limiter"
+	"slotgate/internal/upstreamtest"
 )
 
 // freeAddr returns a loopback address with a currently free port.
@@ -137,7 +138,7 @@ func TestHealthzAndSlotsAnswerWhileSaturated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config.Defaults().Table(): %v", err)
 	}
-	srv := httptest.NewServer(newHandler(upstream, table, slog.New(slog.DiscardHandler), pool, config.Starts{PerMinute: 20, Burst: 8}, 0))
+	srv := httptest.NewServer(newHandler(upstream, table, slog.New(slog.DiscardHandler), pool, config.Starts{PerMinute: 20, Burst: 8}, 0, config.Defaults().Retry))
 	defer srv.Close()
 	client := &http.Client{Timeout: 5 * time.Second}
 
@@ -193,6 +194,131 @@ func TestHoldWarnThreshold(t *testing.T) {
 				t.Errorf("holdWarn(hold_warn_ms=%d) = %v, want %v", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestAbsorbed429ReachesSlots is the end-to-end calibration wiring check: a 429
+// the /v1 handler absorbs is visible on /slots, which proves both handlers share
+// one calibration value.
+func TestAbsorbed429ReachesSlots(t *testing.T) {
+	u := upstreamtest.New(t, upstreamtest.Options{
+		Limit:  5,
+		Chunks: 1,
+		Faults: []upstreamtest.Fault{{Status: http.StatusTooManyRequests}},
+	})
+	// A real client talks to the double, so its URL is available.
+	upstream, err := url.Parse(u.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := limiter.NewPool(4)
+	if err != nil {
+		t.Fatalf("limiter.NewPool(4): %v", err)
+	}
+	table, err := config.Defaults().Table()
+	if err != nil {
+		t.Fatalf("config.Defaults().Table(): %v", err)
+	}
+	srv := httptest.NewTestServer(t, newHandlerWithTransport(
+		upstream, u.Client().Transport, table, slog.New(slog.DiscardHandler), pool,
+		config.Starts{PerMinute: 20, Burst: 8}, 0, config.Retry{Attempts: 3, BaseDelayMS: 1},
+	))
+	client := srv.Client()
+
+	// One attempt is absorbed, the next succeeds: the request returns 200.
+	resp, err := client.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"glm-5.3:dev"}`))
+	if err != nil {
+		t.Fatalf("POST /v1: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1 status = %d, want 200 with one absorbed 429", resp.StatusCode)
+	}
+
+	resp, err = client.Get(srv.URL + "/slots")
+	if err != nil {
+		t.Fatalf("GET /slots: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var slots gate.Slots
+	if err := json.Unmarshal(body, &slots); err != nil {
+		t.Fatalf("GET /slots body %q is not JSON: %v", body, err)
+	}
+	if slots.Absorbed429 != 1 {
+		t.Errorf("GET /slots absorbed_429s = %d, want 1", slots.Absorbed429)
+	}
+}
+
+// TestRetriedErrorReachesSlots is the calibration wiring check with retries on:
+// a 429 the /v1 handler retried is visible on /slots, which proves both handlers
+// share one calibration value.
+func TestRetriedErrorReachesSlots(t *testing.T) {
+	u := upstreamtest.New(t, upstreamtest.Options{
+		Limit:  5,
+		Chunks: 1,
+		Faults: []upstreamtest.Fault{
+			{Status: http.StatusTooManyRequests},
+			{Status: http.StatusTooManyRequests},
+			{Status: http.StatusTooManyRequests},
+		},
+	})
+	upstream, err := url.Parse(u.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := limiter.NewPool(4)
+	if err != nil {
+		t.Fatalf("limiter.NewPool(4): %v", err)
+	}
+	table, err := config.Defaults().Table()
+	if err != nil {
+		t.Fatalf("config.Defaults().Table(): %v", err)
+	}
+	srv := httptest.NewTestServer(t, newHandlerWithTransport(
+		upstream, u.Client().Transport, table, slog.New(slog.DiscardHandler), pool,
+		config.Starts{PerMinute: 20, Burst: 8}, 0, config.Retry{Attempts: 3, BaseDelayMS: 1},
+	))
+	client := srv.Client()
+
+	// The first 429 is absorbed; the retries are then exhausted.
+	resp, err := client.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"glm-5.3:dev"}`))
+	if err != nil {
+		t.Fatalf("POST /v1: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("POST /v1 status = %d, want 429 once the retries are exhausted", resp.StatusCode)
+	}
+	var payload struct {
+		Error struct {
+			Attempts int `json:"attempts"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("POST /v1 body %q is not slotgate's JSON error: %v", body, err)
+	}
+	if payload.Error.Attempts != 3 {
+		t.Errorf("POST /v1 error attempts = %d, want 3", payload.Error.Attempts)
+	}
+
+	resp, err = client.Get(srv.URL + "/slots")
+	if err != nil {
+		t.Fatalf("GET /slots: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var slots gate.Slots
+	if err := json.Unmarshal(body, &slots); err != nil {
+		t.Fatalf("GET /slots body %q is not JSON: %v", body, err)
+	}
+	if slots.Absorbed429 != 3 {
+		t.Errorf("GET /slots absorbed_429s = %d, want 3", slots.Absorbed429)
+	}
+	if slots.ProviderSlotsInUse != 0 {
+		t.Errorf("GET /slots provider_slots_in_use = %d, want the reported 0", slots.ProviderSlotsInUse)
 	}
 }
 

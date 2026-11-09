@@ -16,6 +16,7 @@ package gate
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -37,6 +38,11 @@ type admitter interface {
 	// owner of any derived context: the caller must call it exactly once, after
 	// the response body has been consumed or closed.
 	Acquire(ctx context.Context, weight int64, priority limiter.Priority) (release func(), waited time.Duration, err error)
+	// Reacquire takes only the weighted slot, for a retry after a backoff. The
+	// request already consumed its start token on the first attempt, so a
+	// retry must not wait for another one (RESEARCH.md sections 5.4 and 5.5),
+	// and it re-admits at the primary priority the request started with.
+	Reacquire(ctx context.Context, weight int64) (release func(), err error)
 }
 
 // Request is what admission resolved from a request: the model named in its
@@ -67,15 +73,9 @@ type Budget interface {
 }
 
 // A Calibration reports what the provider's 429 bodies revealed, for /slots
-// (RESEARCH.md section 8). The internal retry layer (#8) supplies the
-// implementation; a nil Calibration reports the "not seen yet" state, zero.
-type Calibration interface {
-	// ProviderSlotsInUse is the last slots_in_use a 429 body reported.
-	ProviderSlotsInUse() int64
-	// Absorbed429 is the number of provider 429s retried internally instead of
-	// being returned to the client.
-	Absorbed429() int64
-}
+// (RESEARCH.md section 8). NewCalibration supplies the implementation the retry
+// layer writes to; a nil Calibration reports the "not seen yet" state, zero.
+// (The interface itself is declared in retry.go, next to its implementation.)
 
 // Options configures a Handler.
 type Options struct {
@@ -100,6 +100,10 @@ type Options struct {
 	// (RESEARCH.md section 5.2). Zero means DefaultHoldWarn; a negative value
 	// disables the warning, for tests and short-lived runs.
 	HoldWarn time.Duration
+	// Retry, when its Attempts exceed 1, retries provider 429/5xx failures
+	// internally before any of the response reaches the client (RESEARCH.md
+	// section 5.5). The zero value forwards the first response.
+	Retry Retry
 }
 
 // Handler is slotgate's HTTP entry point: it admits a request, then streams it
@@ -112,7 +116,8 @@ type Handler struct {
 	calibration Calibration
 	resolve     func(r *http.Request) Request
 	// hold is the slot-hold watchdog; nil when it is disabled.
-	hold *watchdog
+	hold  *watchdog
+	retry Retry
 
 	// models counts admitted requests per model. The mutex is only taken on
 	// the admission and release paths, never while streaming.
@@ -142,6 +147,7 @@ func New(opt Options) *Handler {
 		calibration: opt.Calibration,
 		resolve:     resolve,
 		hold:        newWatchdog(holdWarn, logger),
+		retry:       opt.Retry,
 		models:      make(map[string]int64),
 	}
 }
@@ -170,27 +176,154 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// lease owns the slot across retries; the deferred release below is only a
+	// safety net for a return that skipped the retry loop.
+	lease := newSlotLease(req.Weight, release, nil)
+	if h.admitter != nil {
+		lease.reacquire = h.admitter.Reacquire
+	}
 	if req.Weight > 0 {
 		h.holdRequest(req.Model)
 		// Release after the proxy returns, which is once the response body has
 		// been streamed or closed: a slot must cover the whole SSE stream, not
 		// only the response headers (RESEARCH.md section 5.1). The deferred
 		// finish is the release on every path, including a client that
-		// disconnects mid-stream (`r.Context()`) and a panic in the proxy.
-		defer h.finish(req.Model, release)
+		// disconnects mid-stream (`r.Context()`) and a panic in the proxy. The
+		// lease releases exactly once whether the retry loop gave the slot back
+		// for a backoff or not.
+		defer h.finish(req.Model, lease.releaseSlot)
 		// The watchdog is armed for exactly the span the slot is held and is
 		// disarmed by the defer above on that same span: it warns about a hold
 		// that outlives the threshold and never releases capacity itself. A
 		// weightless request holds no slot, so it is not watched.
 		defer h.hold.watch(req, r)()
 	} else {
-		defer release()
+		defer lease.releaseSlot()
 	}
 
 	rec := &recorder{ResponseWriter: w}
 	upstreamStart := time.Now()
-	h.serveProxy(w, r, rec)
-	h.logRequest(r, req, rec, waited, time.Since(upstreamStart))
+	var attempts int
+	h.serveProxy(r, rec, func() { attempts = h.forward(r, rec, lease) })
+	h.logRequest(r, req, rec, waited, time.Since(upstreamStart), attempts)
+}
+
+// forward sends the request upstream, retrying provider failures that happened
+// before any response byte reached the client (RESEARCH.md section 5.5). It
+// returns the number of upstream attempts.
+//
+// Every attempt that ends in a retryable failure gives the weighted slot back
+// before the backoff and takes it again afterwards, so a request waiting to
+// retry does not hold capacity another request could use.
+func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease) int {
+	attempts := h.retry.attempts()
+	if attempts < 2 {
+		// No retry: stream the response straight through, exactly as the
+		// pass-through proxy does.
+		h.proxy.ServeHTTP(rec, r)
+		return 1
+	}
+
+	replay, err := newBodyReplay(r)
+	if err != nil {
+		h.logger.Info("request body unreadable", "method", r.Method, "path", r.URL.Path, "error", err)
+		http.Error(rec, "read request body", http.StatusBadRequest)
+		return 0
+	}
+
+	for attempt := 1; ; attempt++ {
+		replay.rewind(r)
+		aw := newAttemptWriter(rec)
+		h.proxy.ServeHTTP(aw, r)
+		if !aw.retryable() {
+			return attempt
+		}
+
+		failure := aw.code
+		lease.releaseSlot()
+		h.calibrate(failure, aw.body.Bytes())
+		if attempt >= attempts {
+			// Retries exhausted: the client answers with a single response
+			// that names the attempt count, in the provider's JSON error shape.
+			h.writeFailure(rec, aw, attempt, "slotgate_retries_exhausted")
+			return attempt
+		}
+
+		delay := h.retry.delay(attempt)
+		if after, ok := retryAfter(aw.header, time.Now()); ok && after > delay {
+			delay = after
+		}
+		if err := wait(r.Context(), delay); err != nil {
+			// The client is gone; the write below fails harmlessly, and the
+			// answer still names how far the request got.
+			h.logger.Info("retry abandoned", "method", r.Method, "path", r.URL.Path, "error", err)
+			h.writeFailure(rec, aw, attempt, "slotgate_retry_abandoned")
+			return attempt
+		}
+		if err := lease.acquireSlot(r.Context()); err != nil {
+			h.logger.Info("retry not admitted", "method", r.Method, "path", r.URL.Path, "error", err)
+			h.writeFailure(rec, aw, attempt, "slotgate_retry_abandoned")
+			return attempt
+		}
+		h.logger.Info("retrying upstream failure", "method", r.Method, "path", r.URL.Path,
+			"status", failure, slog.Int("attempt", attempt), slog.Int("attempts", attempts))
+	}
+}
+
+// calibrate records a retryable failure: a 429 feeds the provider signals and,
+// when its body disagrees with the local budget, a calibration warning. A body
+// without the provider's slot fields still counts as an absorbed 429, but
+// carries no numbers to compare.
+func (h *Handler) calibrate(status int, body []byte) {
+	if status != http.StatusTooManyRequests || h.calibration == nil {
+		return
+	}
+	obs, ok := h.calibration.(observer)
+	if !ok {
+		return
+	}
+	report, reportOK := parseProviderReport(body)
+	obs.observe(report, reportOK)
+}
+
+// writeFailure answers the client once, with the provider's status, after an
+// attempt that cannot be retried further or cannot be retried at all. The body
+// names the attempt count and, when the provider's body carried them, its slot
+// numbers, so a failure is diagnosable from the client side. It never forwards
+// the provider's bytes: the response is slotgate's own JSON error, and only what
+// the provider said about the failure is carried over.
+func (h *Handler) writeFailure(rec *recorder, aw *attemptWriter, attempts int, kind string) {
+	body := failureBody(aw, attempts, kind)
+	header := rec.Header()
+	commitHeader(header, aw.header)
+	header.Del("Content-Length")
+	header.Set("Content-Type", "application/json")
+	rec.WriteHeader(aw.code)
+	if _, err := rec.Write(body); err != nil {
+		// The client is gone; the failed write needs no further handling.
+		return
+	}
+}
+
+// failureBody is the JSON body of a retried-and-failed answer.
+func failureBody(aw *attemptWriter, attempts int, kind string) []byte {
+	errorFields := map[string]any{
+		"type":     kind,
+		"attempts": attempts,
+	}
+	if report, ok := parseProviderReport(aw.body.Bytes()); ok {
+		errorFields["code"] = report.Code
+		errorFields["limit"] = report.Limit
+		errorFields["slots_requested"] = report.SlotsRequested
+		errorFields["slots_in_use"] = report.SlotsInUse
+	}
+	payload := map[string]any{"error": errorFields}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		// Every value is a string, a float or an int, so Marshal cannot fail.
+		return []byte(fmt.Sprintf(`{"error":{"type":%q}}`, kind))
+	}
+	return data
 }
 
 // admit resolves the request, admits it and returns the release for the caller
@@ -286,10 +419,9 @@ func (h *Handler) finish(model string, release func()) {
 // logRequest emits the one structured line per proxied request that RESEARCH.md
 // section 8 makes the ledger-drift contract, with the method and path that put
 // it in context. It carries no header value and no body content: Authorization
-// is a secret slotgate must not read. attempts is 1
-// because this request reached the upstream once; the internal retry layer (#8)
-// refines it when it exists.
-func (h *Handler) logRequest(r *http.Request, req Request, rec *recorder, waited, upstream time.Duration) {
+// is a secret slotgate must not read. attempts counts the upstream attempts the
+// internal retry layer made, so an absorbed 429 shows up as 2.
+func (h *Handler) logRequest(r *http.Request, req Request, rec *recorder, waited, upstream time.Duration, attempts int) {
 	h.logger.Info("request",
 		slog.String("method", r.Method),
 		slog.String("path", r.URL.Path),
@@ -299,7 +431,7 @@ func (h *Handler) logRequest(r *http.Request, req Request, rec *recorder, waited
 		slog.Int64("waited_ms", waited.Milliseconds()),
 		slog.Int("status", rec.status()),
 		slog.Int64("upstream_ms", upstream.Milliseconds()),
-		slog.Int("attempts", 1),
+		slog.Int("attempts", attempts),
 		slog.Int64("bytes", rec.written),
 	)
 }
