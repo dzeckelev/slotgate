@@ -7,10 +7,10 @@ Contributors: read [AGENTS.md](AGENTS.md) and the repository conventions in
 [docs/go-style.md](docs/go-style.md) before changing code.
 
 Status: **scaffold only.** The listener, config loader, graceful shutdown, the
-pass-through streaming proxy, the request-start token bucket (`internal/limiter`) and
-the process-wide weighted slot budget (`limiter.Pool`) with its `/slots` report exist,
-including out-of-order admission, the starvation guard and model-weight extraction from
-the request body; retries do not yet.
+pass-through streaming proxy, the request-start token bucket (`internal/limiter`), the
+process-wide weighted slot budget (`limiter.Pool`) with out-of-order admission and the
+starvation guard, model-weight extraction from the request body, and the `/healthz` +
+`/slots` observability surface exist; retries do not yet.
 
 ## Build and run
 
@@ -22,10 +22,28 @@ curl -s http://127.0.0.1:8790/healthz   # ok
 
 The proxy forwards `/v1/*` to the configured upstream unchanged: method, path, query
 string, headers (minus hop-by-hop ones) and body, with SSE responses flushed as they
-arrive instead of buffered. Admission holds the model's weight from the resolved
-table until the response stream ends. `/healthz` answers `ok` locally, and `GET /slots`
-reports the weighted budget (`capacity`, `in_use`, `queued`, `oldest_queued_ms`)
-without consuming a slot.
+arrive instead of buffered. Admission holds the model's weight from the resolved table
+until the response stream ends, admitting queued requests out of order when a later,
+lighter one fits the free remainder. `/healthz` answers `ok` locally.
+
+`GET /slots` reports slotgate's own view without consuming a slot, so it answers while
+the budget is saturated:
+
+```json
+{"capacity":10,"in_use":10,"queued":2,"oldest_wait_ms":1200,"models":{"glm-5.3:dev":2},"provider_slots_in_use":0,"absorbed_429s":0}
+```
+
+`capacity`, `in_use`, `queued` and `oldest_wait_ms` describe the local budget (weights
+are scaled by 2, so `capacity` is 10 for a 5-slot plan); `models` counts the admitted
+requests in flight per model; `provider_slots_in_use` is the last `slots_in_use` a
+provider 429 body reported and `absorbed_429s` the number of provider rejections retried
+internally (both 0 until retry calibration lands). `/healthz` and `/slots` are never
+admitted.
+
+Each proxied model request emits one structured log line with `model`, `weight`,
+`waited_ms`, `status`, `upstream_ms`, `attempts` and `bytes`. `log.format` selects
+`text` or `json` and `log.level` sets the minimum level. Logs never contain the
+`Authorization` header value or request bodies.
 
 ## Configuration
 
