@@ -344,23 +344,58 @@ func TestRetryForwardsOtherRateLimits(t *testing.T) {
 	}
 }
 
+// TestRetryAbsorbsOversized429Body pins what happens to a 429 body past the
+// retry bound: only the prefix is held, so the attempt is retried like any other
+// unparseable 429 instead of being replayed short against a full Content-Length.
+func TestRetryAbsorbsOversized429Body(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		huge := `{"error":{"code":"tokens_per_minute_exceeded","message":"` +
+			strings.Repeat("x", maxRetryBody) + `"}}`
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{{Status: http.StatusTooManyRequests, Body: huge}},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 2, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d: the oversized 429 is retried", rec.Code, http.StatusOK)
+		}
+		if n := len(u.Events()); n != 2 {
+			t.Errorf("upstream attempts = %d, want 2", n)
+		}
+	})
+}
+
 // TestRetryBodyScope pins which 429 bodies the retry absorbs.
 func TestRetryBodyScope(t *testing.T) {
 	tests := []struct {
-		name   string
-		status int
-		body   string
-		want   bool
+		name      string
+		status    int
+		body      string
+		truncated bool
+		want      bool
 	}{
 		{name: "concurrency rejection", status: http.StatusTooManyRequests, body: `{"error":{"code":"concurrency_limit_exceeded","limit":5,"slots_requested":2,"slots_in_use":5}}`, want: true},
 		{name: "other rate limit", status: http.StatusTooManyRequests, body: `{"error":{"code":"spend_limit_exceeded","limit":1,"slots_requested":1,"slots_in_use":1}}`, want: false},
 		{name: "unparseable body", status: http.StatusTooManyRequests, body: "429 too many requests", want: true},
+		{name: "truncated body", status: http.StatusTooManyRequests, body: `{"error":{"code":"spend_limit_exceeded"}}`, truncated: true, want: true},
 		{name: "body without code", status: http.StatusTooManyRequests, body: `{"error":{"limit":5,"slots_requested":2,"slots_in_use":5}}`, want: true},
 		{name: "server error is always retried", status: http.StatusServiceUnavailable, body: "down", want: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := retryBody(tc.status, []byte(tc.body), false); got != tc.want {
+			if got := retryBody(tc.status, []byte(tc.body), tc.truncated); got != tc.want {
 				t.Errorf("retryBody(%d, %q) = %v, want %v", tc.status, tc.body, got, tc.want)
 			}
 		})

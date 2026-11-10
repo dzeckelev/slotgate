@@ -174,8 +174,12 @@ func retryBody(status int, body []byte, truncated bool) bool {
 		return true
 	}
 	if truncated {
-		// A body larger than the bound is not the documented rejection shape.
-		return false
+		// A body larger than the bound cannot be parsed, but it is still a
+		// 429: the provider documents exactly one 429 shape, so it is treated
+		// like an unparseable body and retried. Forwarding it is not an
+		// option, because only the held prefix survived, and the provider's
+		// Content-Length would advertise bytes that were dropped.
+		return true
 	}
 	code, ok := parseProviderCode(body)
 	if !ok || code == "" {
@@ -272,11 +276,6 @@ func (w *attemptWriter) Write(p []byte) (int, error) {
 			w.truncated = true
 		}
 		return len(p), nil
-	}
-	if !w.committed {
-		// A held attempt whose body the loop did not swallow: this is the
-		// first body byte, so commit it before writing through.
-		w.commit(w.code)
 	}
 	return w.dst.Write(p)
 }
