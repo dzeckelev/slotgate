@@ -42,9 +42,18 @@ starts:
   per_minute: 20
   burst: 8
 
-# Internal retry of provider 429/5xx responses. Accepted and validated, but
-# nothing retries yet: retries are a later issue, and until then `attempts` is
-# only reported in the request log as 1.
+# Internal retry of provider 429/5xx responses (RESEARCH.md section 5.5). The
+# slot is released for each backoff and taken again afterwards, and a retry does
+# not spend a second request-start token.
+#
+# `attempts` is the total number of upstream attempts, including the first, and
+# must be between 1 and 10. Only a 429 coded `concurrency_limit_exceeded` is
+# retried; a 429 for another reason (token or spend limit) and 400/402/403/404
+# are forwarded to the client unchanged.
+#
+# `base_delay_ms` is the first backoff; each later attempt doubles it, capped by
+# `max_delay_ms` (0 means no cap), with jitter, or the wait a `Retry-After`
+# header asks for when that is longer.
 retry:
   attempts: 3
   base_delay_ms: 800
@@ -56,9 +65,10 @@ retry:
 admission:
   starvation_ms: 30000
 
-# Request-hold watchdog threshold in milliseconds: the slot of a request held
-# longer than this is logged at WARN. Accepted and validated, but the watchdog
-# is a later issue, so nothing warns yet.
+# Request-hold watchdog threshold in milliseconds: a slot held longer than this
+# is logged at WARN. It warns only and never releases capacity, and time spent
+# waiting out a retry backoff does not count, because the slot is released for
+# it. `0` disables the watchdog.
 hold_warn_ms: 900000
 
 # `format` is text or json; `level` is debug, info, warn or error. Logs go to

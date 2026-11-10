@@ -1,7 +1,8 @@
 // Command slotgate is a local weighted-concurrency gate in front of an
-// OpenAI-compatible provider. It streams /v1 requests through to the upstream
-// unchanged; the weighted semaphore and start bucket admit them, and retries
-// arrive in a later issue.
+// [OI]-compatible provider. It streams /v1 requests through to the upstream;
+// the weighted semaphore and start bucket admit them, and a provider failure
+// before any response byte reaches the client is retried internally
+// (RESEARCH.md section 5.5).
 package main
 
 import (

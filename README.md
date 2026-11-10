@@ -313,9 +313,12 @@ serialised chain: when slots are scarce, a parent that spawns two subagents runs
 one after the other (RESEARCH.md section 6). That is expected behaviour of a shared
 budget, not a bug, and slotgate deliberately does not pre-allocate slots to subagents.
 
-Still to come: internal retries on 429/5xx (RESEARCH.md section 5.5) and the hold
-watchdog. Until then a provider 429 reaches OpenCode, and `retry`/`hold_warn_ms` are
-accepted but inert; see the notes in
+Internal retries and the hold watchdog shipped together with the slot budget (the
+retry behaviour is described under [Retries](#retries)). A provider 429 that is the
+capacity rejection never reaches OpenCode: it is absorbed and retried, and the client
+only sees an error once `retry.attempts` is exhausted or the request can no longer be
+retried. `hold_warn_ms` warns about a slot held far longer than an ordinary stream but
+never releases capacity itself. See the notes in
 [slotgate.example.yaml](slotgate.example.yaml).
 
 ## Tests
