@@ -774,7 +774,7 @@ func (b *behaviour) reset() {
 	b.log = nil
 }
 
-// modelOf reads the model field of an [OI] request body. It decodes only that
+// modelOf reads the model field of an OpenAI request body. It decodes only that
 // one field: the double never inspects message content.
 func modelOf(body []byte) string {
 	if len(bytes.TrimSpace(body)) == 0 {
