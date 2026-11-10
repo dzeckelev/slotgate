@@ -736,3 +736,17 @@ func TestParallelUpstreams(t *testing.T) {
 		})
 	}
 }
+
+// TestUpstreamURL pins the base URL helper tests hand to a proxy config: the
+// double's URL with the API prefix, and no trailing slash to double up on the
+// proxied path.
+func TestUpstreamURL(t *testing.T) {
+	u := New(t, Options{Limit: 2})
+	got := u.UpstreamURL(t)
+	if want := u.URL() + "/v1"; got.String() != want {
+		t.Errorf("UpstreamURL() = %q, want %q", got, want)
+	}
+	if got.Scheme != "http" || got.Host == "" {
+		t.Errorf("UpstreamURL() = %+v, want an absolute http URL the proxy can dial", got)
+	}
+}
