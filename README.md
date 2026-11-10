@@ -348,3 +348,29 @@ never releases capacity itself. See the notes in
 ```sh
 go test ./...
 ```
+
+`go test -race ./...` must pass (AGENTS.md); race reports block a change.
+
+### Acceptance suite
+
+The eight acceptance criteria of RESEARCH.md section 9 are executable, as an end-to-end
+suite behind the `e2e` build tag:
+
+```sh
+go test -tags e2e ./...
+```
+
+The tests live next to the command (`cmd/slotgate/e2e_*_test.go`) and drive the binary's
+own handler wiring: a YAML file loaded through `config.Load`, the resolved weight table,
+the process-wide pool, the start bucket, the weigher, the retry layer and the streaming
+proxy, assembled by `newHandlerWithTransport` exactly as the process assembles them, with
+`internal/upstreamtest` as the provider, so no request reaches `api.electronhub.ai`. Each
+criterion is one named test, and the suite's package comment maps the eight to their
+names.
+
+The criteria stated as elapsed time run inside a `testing/synctest` bubble, so "20
+requests in ten rounds" and "a request that waits ten minutes" are measured exactly and
+cost milliseconds. The one criterion stated as a real-world deadline — a client
+disconnect releasing its slot within a second — runs on the real clock against a loopback
+front, because a fake clock cannot prove it.
+
