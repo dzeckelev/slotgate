@@ -428,3 +428,35 @@ func TestValidateBoundsRetryAttempts(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateUpstreamRejectsUntransportableURLs pins the fail-fast contract for
+// the one field that must be reachable: a URL with a scheme the transport cannot
+// speak, or with no host at all, is rejected at load time rather than at the
+// first request (RESEARCH.md section 7).
+func TestValidateUpstreamRejectsUntransportableURLs(t *testing.T) {
+	clearEnv(t)
+	for _, upstream := range []string{
+		"ftp://example.test/v1",
+		"example.test/v1",
+		"https://",
+	} {
+		cfg := Defaults()
+		cfg.Upstream = upstream
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("Validate() with upstream %q = nil, want an error", upstream)
+		}
+	}
+}
+
+// TestValidateUpstreamAcceptsHttpAndHttps keeps the rejection from being too
+// broad: both schemes the transport speaks are accepted.
+func TestValidateUpstreamAcceptsHttpAndHttps(t *testing.T) {
+	clearEnv(t)
+	for _, upstream := range []string{"http://127.0.0.1:1234/v1", "https://api.example.test/v1"} {
+		cfg := Defaults()
+		cfg.Upstream = upstream
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("Validate() with upstream %q = %v, want no error", upstream, err)
+		}
+	}
+}

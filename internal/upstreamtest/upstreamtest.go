@@ -72,6 +72,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"sync"
@@ -234,6 +235,17 @@ func (u *Upstream) Client() *http.Client { return u.server.Client() }
 func (u *Upstream) URL() string {
 	_ = u.Client()
 	return u.server.URL
+}
+
+// UpstreamURL returns URL()+"/v1" parsed as a URL, which is the shape a proxy
+// base URL needs.
+func (u *Upstream) UpstreamURL(t testing.TB) *url.URL {
+	t.Helper()
+	base, err := url.Parse(u.URL() + "/v1")
+	if err != nil {
+		t.Fatalf("parse upstream URL %q: %v", u.URL()+"/v1", err)
+	}
+	return base
 }
 
 // Close stops the double and finishes its handlers, so Stats is final
