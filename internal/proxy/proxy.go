@@ -23,6 +23,10 @@ type Config struct {
 	Upstream *url.URL
 	// Logger records proxy failures. A nil Logger discards them.
 	Logger *slog.Logger
+	// Transport, when non-nil, is the RoundTripper that reaches the upstream.
+	// A nil Transport uses http.DefaultTransport; a test points it at the
+	// upstream double's client so no real network is used.
+	Transport http.RoundTripper
 }
 
 // Handler is slotgate's pass-through HTTP proxy.
@@ -69,6 +73,7 @@ func New(cfg Config) *Handler {
 		// Flush immediately after every write so SSE chunks reach the client
 		// as they arrive instead of at end of stream.
 		FlushInterval: -1,
+		Transport:     cfg.Transport,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			// Log the failure without header values: Authorization must never
 			// appear in logs.

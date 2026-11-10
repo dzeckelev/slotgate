@@ -9,8 +9,8 @@ Contributors: read [AGENTS.md](AGENTS.md) and the repository conventions in
 Status: **scaffold only.** The listener, config loader, graceful shutdown, the
 pass-through streaming proxy, the request-start token bucket (`internal/limiter`), the
 process-wide weighted slot budget (`limiter.Pool`) with out-of-order admission and the
-starvation guard, model-weight extraction from the request body, and the `/healthz` +
-`/slots` observability surface exist; retries do not yet.
+starvation guard, model-weight extraction from the request body, internal retries with
+429 calibration, and the `/healthz` + `/slots` observability surface exist.
 
 ## Build and run
 
@@ -37,8 +37,37 @@ the budget is saturated:
 are scaled by 2, so `capacity` is 10 for a 5-slot plan); `models` counts the admitted
 requests in flight per model; `provider_slots_in_use` is the last `slots_in_use` a
 provider 429 body reported and `absorbed_429s` the number of provider rejections retried
-internally (both 0 until retry calibration lands). `/healthz` and `/slots` are never
-admitted.
+internally. `/healthz` and `/slots` are never admitted.
+
+### Retries
+
+`429`, `500`, `502`, `503` and `504` from the upstream are retried internally, up to
+`retry.attempts` total attempts (default 3) with exponential backoff from
+`retry.base_delay_ms` (default 800) capped at `retry.max_delay_ms` (default 15000) and
+jitter, or the wait a `Retry-After` header asks for when that is longer. The weighted
+slot is given back for the whole backoff and taken again afterwards, so a request
+waiting to retry does not idle capacity; a retry does not spend a second request-start
+token.
+
+A 429 is retried only when it is the provider's capacity rejection, carrying
+`code: "concurrency_limit_exceeded"`. A 429 for another reason, such as a token or
+spend rate limit, is not a capacity signal slotgate can absorb: it is forwarded to the
+client unchanged, with one upstream attempt. A 429 body that does not parse, or that
+carries no `code`, is still retried, because the provider documents exactly one 429
+shape.
+
+`400`, `402`, `403` and `404` are forwarded unchanged and never retried. Once any
+response byte has reached the client the attempt is committed, so a failure after that
+point is not retried. A retryable response that is absorbed never reaches the client;
+when every attempt fails, the client receives one response with the last provider
+status and a slotgate JSON error naming the attempt count:
+
+```json
+{"error":{"type":"slotgate_retries_exhausted","attempts":3,"code":"concurrency_limit_exceeded","limit":5,"slots_requested":2,"slots_in_use":5}}
+```
+
+A 429 body's `limit`, `slots_requested` and `slots_in_use` also feed `/slots`, and a
+warning is logged when they disagree with slotgate's own view of the budget.
 
 Each proxied model request emits one structured log line with `model`, `weight`,
 `waited_ms`, `status`, `upstream_ms`, `attempts` and `bytes`. `log.format` selects
@@ -284,9 +313,12 @@ serialised chain: when slots are scarce, a parent that spawns two subagents runs
 one after the other (RESEARCH.md section 6). That is expected behaviour of a shared
 budget, not a bug, and slotgate deliberately does not pre-allocate slots to subagents.
 
-Still to come: internal retries on 429/5xx (RESEARCH.md section 5.5) and the hold
-watchdog. Until then a provider 429 reaches OpenCode, and `retry`/`hold_warn_ms` are
-accepted but inert; see the notes in
+Internal retries and the hold watchdog shipped together with the slot budget (the
+retry behaviour is described under [Retries](#retries)). A provider 429 that is the
+capacity rejection never reaches OpenCode: it is absorbed and retried, and the client
+only sees an error once `retry.attempts` is exhausted or the request can no longer be
+retried. `hold_warn_ms` warns about a slot held far longer than an ordinary stream but
+never releases capacity itself. See the notes in
 [slotgate.example.yaml](slotgate.example.yaml).
 
 ## Tests

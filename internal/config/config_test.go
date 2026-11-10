@@ -395,3 +395,36 @@ func TestTableRejectsWithoutValidate(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateBoundsRetryAttempts keeps a mistyped retry.attempts from turning
+// one request into a long retry chain: the config rejects both ends of the
+// range and accepts the cap.
+func TestValidateBoundsRetryAttempts(t *testing.T) {
+	tests := []struct {
+		name     string
+		attempts int
+		wantErr  bool
+	}{
+		{name: "zero", attempts: 0, wantErr: true},
+		{name: "negative", attempts: -1, wantErr: true},
+		{name: "one", attempts: 1},
+		{name: "cap", attempts: MaxRetryAttempts},
+		{name: "above cap", attempts: MaxRetryAttempts + 1, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Defaults()
+			cfg.Retry.Attempts = tc.attempts
+			err := cfg.Validate()
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "retry.attempts") {
+					t.Fatalf("Validate() with attempts %d = %v, want an error about retry.attempts", tc.attempts, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Validate() with attempts %d = %v, want no error", tc.attempts, err)
+			}
+		})
+	}
+}
