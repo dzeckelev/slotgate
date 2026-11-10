@@ -40,6 +40,7 @@ func chatBody(model string) string {
 // entirely. A real listener gives the front its own URL and the double keeps
 // its in-memory transport.
 type burstGate struct {
+	t       *testing.T
 	handler *Handler
 	pool    *limiter.Pool
 	front   *httptest.Server
@@ -74,11 +75,27 @@ func newBurstGate(t *testing.T, u *upstreamtest.Upstream) *burstGate {
 	})
 	front := httptest.NewServer(h)
 	t.Cleanup(front.Close)
-	return &burstGate{handler: h, pool: pool, front: front}
+	return &burstGate{t: t, handler: h, pool: pool, front: front}
 }
 
 // client returns a client that reaches the front server.
-func (b *burstGate) client() *http.Client { return b.front.Client() }
+//
+// The client does not reuse connections. Under a burst, net/http's keep-alive
+// pool hands a fresh request a connection the front server is closing at the
+// same moment, and the truncated body surfaces as "unexpected EOF" on roughly
+// 1-3% of the requests. That is a client-pool artifact of opening twenty
+// connections to one server at once, not something the gate can influence: a
+// stock httputil.ReverseProxy in front of a streaming handler reproduces it at
+// the same rate. A fresh connection per request keeps a failure here a real
+// one.
+func (b *burstGate) client() *http.Client {
+	c := b.front.Client()
+	transport := c.Transport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
+	cloned := &http.Client{Transport: transport}
+	b.t.Cleanup(transport.CloseIdleConnections)
+	return cloned
+}
 
 // post starts one completion for model and returns once it has finished,
 // reading the whole body so the request's slot is released. The result is sent
