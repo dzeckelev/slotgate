@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -345,12 +347,53 @@ func TestRetryForwardsOtherRateLimits(t *testing.T) {
 	}
 }
 
-// TestRetryAbsorbsOversized429Body pins what happens to a 429 body past the
-// retry bound: only the prefix is held, so the attempt is retried like any other
-// unparseable 429 instead of being replayed short against a full Content-Length.
-func TestRetryAbsorbsOversized429Body(t *testing.T) {
+// TestRetryForwardsOversizedNonCapacity429 pins the policy for a 429 whose body
+// overruns the retry bound and whose prefix names a code that is not the
+// capacity rejection: it is the client's answer, so it is forwarded verbatim
+// with one upstream attempt instead of being retried as unparseable. The held
+// prefix is written and the live tail streams after it, so the client gets the
+// provider's body whole, framed as the provider framed it.
+func TestRetryForwardsOversizedNonCapacity429(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		huge := `{"error":{"code":"tokens_per_minute_exceeded","message":"` +
+		body := `{"error":{"code":"tokens_per_minute_exceeded","message":"` +
+			strings.Repeat("x", maxRetryBody) + `"}}`
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{{Status: http.StatusTooManyRequests, Body: body}},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 2, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("client status = %d, want %d: an oversized non-capacity 429 is forwarded", rec.Code, http.StatusTooManyRequests)
+		}
+		if got := rec.Body.String(); got != body {
+			t.Errorf("client body length = %d, want the provider's %d bytes verbatim: prefix and live tail must both arrive",
+				len(got), len(body))
+		}
+		if n := len(u.Events()); n != 1 {
+			t.Errorf("upstream attempts = %d, want 1: a 429 coded otherwise is not absorbed", n)
+		}
+	})
+}
+
+// TestRetryAbsorbsOversizedCapacity429 is the other side of the same policy: an
+// oversized 429 whose prefix names the capacity rejection is still absorbed and
+// retried, because that is the rejection slotgate exists to take away from the
+// client.
+func TestRetryAbsorbsOversizedCapacity429(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		huge := `{"error":{"code":"concurrency_limit_exceeded","message":"` +
 			strings.Repeat("x", maxRetryBody) + `"}}`
 		u := upstreamtest.New(t, upstreamtest.Options{
 			Limit:  5,
@@ -370,12 +413,198 @@ func TestRetryAbsorbsOversized429Body(t *testing.T) {
 		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
 
 		if rec.Code != http.StatusOK {
-			t.Fatalf("client status = %d, want %d: the oversized 429 is retried", rec.Code, http.StatusOK)
+			t.Fatalf("client status = %d, want %d: the oversized capacity 429 is retried", rec.Code, http.StatusOK)
 		}
 		if n := len(u.Events()); n != 2 {
 			t.Errorf("upstream attempts = %d, want 2", n)
 		}
 	})
+}
+
+// oversized429Body returns a 429 body longer than the retry bound whose error
+// code ends exactly at body offset codeEnd, so a test can put the code's closing
+// quote at, or past, the bound.
+func oversized429Body(code string, codeEnd int) string {
+	head := `{"error":{"message":"`
+	mid := `","code":"` + code + `"`
+	pad := codeEnd - len(head) - len(mid)
+	if pad < 0 {
+		panic("oversized429Body: codeEnd is too small")
+	}
+	return head + strings.Repeat("x", pad) + mid + `,"type":"rate_limit_exceeded"}}`
+}
+
+// chunkedBody reads out pre-cut chunks in order, so a test can place a write
+// boundary exactly where TCP chunking can: the proxy copies whatever each Read
+// returns.
+type chunkedBody struct {
+	chunks [][]byte
+}
+
+func (b *chunkedBody) Read(p []byte) (int, error) {
+	if len(b.chunks) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.chunks[0])
+	b.chunks[0] = b.chunks[0][n:]
+	if len(b.chunks[0]) == 0 {
+		b.chunks = b.chunks[1:]
+	}
+	return n, nil
+}
+
+func (b *chunkedBody) Close() error { return nil }
+
+// TestAttemptWriterForwardsOversized429Whole pins the one shot attemptWriter
+// gets at forwarding an oversized 429: the code is looked for in the prefix that
+// the first overrun write leaves behind, and when it is there the held prefix and
+// the rest of that same write go out in order. A chunk that straddles the bound
+// must not produce a short body under the provider's Content-Length.
+func TestAttemptWriterForwardsOversized429Whole(t *testing.T) {
+	// The code's closing quote is the last byte of the held prefix: it arrives
+	// only with the retained part of the overrun write below.
+	body := oversized429Body("tokens_per_minute_exceeded", maxRetryBody)
+
+	rec := httptest.NewRecorder()
+	aw := newAttemptWriter(rec)
+	aw.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	aw.WriteHeader(http.StatusTooManyRequests)
+
+	// First write stops 5 bytes short of the bound, so the second write keeps 5
+	// bytes and drops the rest: exactly the straddling chunk TCP can produce.
+	cut := maxRetryBody - 5
+	if _, err := aw.Write([]byte(body[:cut])); err != nil {
+		t.Fatalf("first Write: %v", err)
+	}
+	if _, err := aw.Write([]byte(body[cut:])); err != nil {
+		t.Fatalf("second Write: %v", err)
+	}
+
+	if aw.retryable() || !aw.committed {
+		t.Fatalf("committed = %v, retryable = %v; want the oversized 429 forwarded whole", aw.committed, aw.retryable())
+	}
+	if got := rec.Body.String(); got != body {
+		t.Errorf("client body length = %d, want the provider's %d bytes whole", len(got), len(body))
+	}
+	if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(body)) {
+		t.Errorf("client Content-Length = %q, want the provider's %d", got, len(body))
+	}
+}
+
+// TestAttemptWriterNeverForwardsAfterDropping pins the other half: when the
+// code's value runs past the bound, bytes are already gone, so the attempt is
+// only ever retried or answered with slotgate's own error. It must not commit
+// and replay the prefix short, and a later write must not re-open the decision.
+func TestAttemptWriterNeverForwardsAfterDropping(t *testing.T) {
+	// The code's closing quote sits 10 bytes past the bound, so those bytes are
+	// dropped and the held prefix can never name a whole code.
+	body := oversized429Body("tokens_per_minute_exceeded", maxRetryBody+10)
+
+	rec := httptest.NewRecorder()
+	aw := newAttemptWriter(rec)
+	aw.WriteHeader(http.StatusTooManyRequests)
+
+	cut := maxRetryBody - 5
+	if _, err := aw.Write([]byte(body[:cut])); err != nil {
+		t.Fatalf("first Write: %v", err)
+	}
+	if _, err := aw.Write([]byte(body[cut:])); err != nil {
+		t.Fatalf("second Write: %v", err)
+	}
+	if _, err := aw.Write([]byte("trailing tail")); err != nil {
+		t.Fatalf("third Write: %v", err)
+	}
+
+	if aw.committed {
+		t.Error("the attempt committed after bytes were dropped, want it retryable")
+	}
+	if !aw.truncated {
+		t.Error("truncated = false, want the dropped tail reported")
+	}
+	if !aw.retryable() {
+		t.Error("a truncated 429 reports not retryable, want it retried rather than replayed short")
+	}
+	if got := rec.Body.String(); got != "" {
+		t.Errorf("client body = %q, want nothing: a dropped tail must never be forwarded", got)
+	}
+}
+
+// TestRetryForwardsOversized429AcrossChunks is the reviewer's scenario end to
+// end: the provider's 429 body is longer than the retry bound and its code's
+// closing quote arrives only with the retained part of the first overrun chunk.
+// The client must get the provider's body whole under its Content-Length, not a
+// body shortened at the bound.
+func TestRetryForwardsOversized429AcrossChunks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		body := oversized429Body("tokens_per_minute_exceeded", maxRetryBody)
+		cut := maxRetryBody - 5
+		var calls atomic.Int64
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header: http.Header{
+					"Content-Type":   []string{"application/json"},
+					"Content-Length": []string{strconv.Itoa(len(body))},
+				},
+				Body:          &chunkedBody{chunks: [][]byte{[]byte(body[:cut]), []byte(body[cut:])}},
+				ContentLength: int64(len(body)),
+				Request:       r,
+			}, nil
+		})
+		base, err := url.Parse("http://upstream.invalid")
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 2, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("client status = %d, want %d: an oversized non-capacity 429 is forwarded", rec.Code, http.StatusTooManyRequests)
+		}
+		if got := len(rec.Body.String()); got != len(body) {
+			t.Errorf("client body length = %d, want the provider's %d bytes: a chunk boundary at the retry bound must not shorten it", got, len(body))
+		}
+		if got := rec.Body.String(); got != body {
+			t.Errorf("client body differs from the provider body")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Errorf("upstream attempts = %d, want 1: the 429 is the client's answer", got)
+		}
+	})
+}
+
+// TestScanCode pins the tolerant read of a JSON prefix that ends mid-object: it
+// finds the code when the prefix carries it whole, and reports none when the cut
+// falls inside the value.
+func TestScanCode(t *testing.T) {
+	tests := []struct {
+		name   string
+		prefix string
+		code   string
+		ok     bool
+	}{
+		{name: "whole object", prefix: `{"error":{"code":"spend_limit_exceeded"}}`, code: "spend_limit_exceeded", ok: true},
+		{name: "cut after the code", prefix: `{"error":{"code":"spend_limit_exceeded","message":"xx`, code: "spend_limit_exceeded", ok: true},
+		{name: "with whitespace", prefix: `{"error":{"code" :  "spend_limit_exceeded"`, code: "spend_limit_exceeded", ok: true},
+		{name: "cut inside the value", prefix: `{"error":{"code":"spend_lim`, ok: false},
+		{name: "no code", prefix: `{"error":{"message":"rate limited`, ok: false},
+		{name: "escaped quote in a message", prefix: `{"error":{"message":"say \"code\" louder`, ok: false},
+		{name: "empty", prefix: "", ok: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			code, ok := scanCode([]byte(tc.prefix))
+			if ok != tc.ok || code != tc.code {
+				t.Errorf("scanCode(%q) = %q, %v; want %q, %v", tc.prefix, code, ok, tc.code, tc.ok)
+			}
+		})
+	}
 }
 
 // TestRetryBodyScope pins which 429 bodies the retry absorbs.
@@ -390,9 +619,17 @@ func TestRetryBodyScope(t *testing.T) {
 		{name: "concurrency rejection", status: http.StatusTooManyRequests, body: `{"error":{"code":"concurrency_limit_exceeded","limit":5,"slots_requested":2,"slots_in_use":5}}`, want: true},
 		{name: "other rate limit", status: http.StatusTooManyRequests, body: `{"error":{"code":"spend_limit_exceeded","limit":1,"slots_requested":1,"slots_in_use":1}}`, want: false},
 		{name: "unparseable body", status: http.StatusTooManyRequests, body: "429 too many requests", want: true},
-		{name: "truncated body", status: http.StatusTooManyRequests, body: `{"error":{"code":"spend_limit_exceeded"}}`, truncated: true, want: true},
+		// A truncated body is never forwarded: its tail was dropped, so the
+		// provider's framing could not describe it. An oversized 429 that does
+		// name another code is turned away earlier, by attemptWriter, while the
+		// whole body is still available.
+		{name: "truncated body naming another code", status: http.StatusTooManyRequests, body: `{"error":{"code":"spend_limit_exceeded"}}`, truncated: true, want: true},
+		{name: "truncated body naming the concurrency code", status: http.StatusTooManyRequests, body: `{"error":{"code":"concurrency_limit_exceeded","message":"too`, truncated: true, want: true},
+		{name: "truncated body with no code", status: http.StatusTooManyRequests, body: `{"error":{"message":"too many requests, slo`, truncated: true, want: true},
+		{name: "truncated body cut inside the code", status: http.StatusTooManyRequests, body: `{"error":{"code":"spend_lim`, truncated: true, want: true},
 		{name: "body without code", status: http.StatusTooManyRequests, body: `{"error":{"limit":5,"slots_requested":2,"slots_in_use":5}}`, want: true},
 		{name: "server error is always retried", status: http.StatusServiceUnavailable, body: "down", want: true},
+		{name: "truncated server error is always retried", status: http.StatusServiceUnavailable, body: "dow", truncated: true, want: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -652,14 +889,63 @@ func TestParseProviderReport(t *testing.T) {
 	}
 }
 
-// TestCalibrationWarnsWhenProviderDisagrees pins the calibration warning: a 429
-// whose numbers disagree with the local budget is logged as a WARNING, and the
-// /slots counters still move.
-func TestCalibrationWarnsWhenProviderDisagrees(t *testing.T) {
+// TestCalibrationWarnsWhenSlotsInUseDisagrees pins the calibration warning: a
+// 429 whose slots_in_use disagrees with the local budget is logged as a WARNING,
+// and the /slots counters still move.
+func TestCalibrationWarnsWhenSlotsInUseDisagrees(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logger, logs := captureLogger()
-		// Local view: capacity 2.5 slots, 0 in use (both scaled by 2 in the
-		// pool, so a budget of 5 reads as 2.5 provider slots).
+		// Local view: capacity 5 slots, 0 in use. The provider reports the same
+		// limit but claims 4 slots are in use, which is the drift a WARN is for.
+		cal := NewCalibration(logger, recordingBudget{capacity: 10, inUse: 0})
+
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{{
+				Status: http.StatusTooManyRequests,
+				Body:   upstreamtest.FailureBody(5, 1, 4, "interactive", 1),
+			}},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:       proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger:      slog.New(slog.DiscardHandler),
+			Calibration: cal,
+			Retry:       Retry{Attempts: 2, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if got := cal.Absorbed429(); got != 1 {
+			t.Errorf("Absorbed429 = %d, want 1", got)
+		}
+		if got := cal.ProviderSlotsInUse(); got != 4 {
+			t.Errorf("ProviderSlotsInUse = %d, want the reported 4", got)
+		}
+		if !strings.Contains(logs.String(), "level=WARN") {
+			t.Errorf("no calibration WARNING logged:\n%s", logs.String())
+		}
+		if !strings.Contains(logs.String(), "provider_slots_in_use=4") {
+			t.Errorf("calibration warning has no provider numbers:\n%s", logs.String())
+		}
+	})
+}
+
+// TestCalibrationReportsLimitMismatchAtInfo keeps the documented tuning quiet: a
+// provider limit above the local capacity is what RESEARCH.md section 2.3
+// recommends (run below the limit: 5 slots, capacity 4), so it is reported at
+// INFO and must not raise the WARNING a real ledger disagreement raises.
+func TestCalibrationReportsLimitMismatchAtInfo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logger, logs := captureLogger()
+		// Local view: capacity 2.5 slots, 0 in use. The provider reports limit
+		// 2, which is a tuning difference, not a drift in slots_in_use.
 		cal := NewCalibration(logger, recordingBudget{capacity: 5, inUse: 0})
 
 		u := upstreamtest.New(t, upstreamtest.Options{
@@ -682,17 +968,14 @@ func TestCalibrationWarnsWhenProviderDisagrees(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("client status = %d, want %d", rec.Code, http.StatusOK)
 		}
+		if got := logs.String(); strings.Contains(got, "level=WARN") {
+			t.Errorf("a limit-only difference logged a warning:\n%s", got)
+		}
+		if got := logs.String(); !strings.Contains(got, "level=INFO") || !strings.Contains(got, "provider_limit=2") {
+			t.Errorf("no INFO line naming the provider limit:\n%s", got)
+		}
 		if got := cal.Absorbed429(); got != 1 {
 			t.Errorf("Absorbed429 = %d, want 1", got)
-		}
-		if got := cal.ProviderSlotsInUse(); got != 0 {
-			t.Errorf("ProviderSlotsInUse = %d, want 0: the slot-free 429 reported none in use", got)
-		}
-		if !strings.Contains(logs.String(), "level=WARN") {
-			t.Errorf("no calibration WARNING logged:\n%s", logs.String())
-		}
-		if !strings.Contains(logs.String(), "provider_limit=2") {
-			t.Errorf("calibration warning has no provider numbers:\n%s", logs.String())
 		}
 	})
 }
@@ -1080,6 +1363,376 @@ func TestHoldWatchdogPausedAcrossBackoff(t *testing.T) {
 		}
 		if got := h.hold.active(); got != 0 {
 			t.Errorf("held watches after the request = %d, want 0", got)
+		}
+	})
+}
+
+// TestRetryDisabledForOversizedBody pins the replay bound: a request body too
+// large to hold is not buffered at all, so that request is served with a single
+// attempt and its body streamed untouched. The weightless row is the traffic the
+// weigher exempts from queueing: exempt traffic must not carry unbounded memory
+// either.
+func TestRetryDisabledForOversizedBody(t *testing.T) {
+	const bound = 64
+	body := `{"model":"glm-5.3:dev","messages":[{"content":"` + strings.Repeat("x", 2*bound) + `"}]}`
+	tests := []struct {
+		name   string
+		weight int64
+	}{
+		{name: "queued", weight: 2},
+		{name: "weightless", weight: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logger, logs := captureLogger()
+				var calls atomic.Int64
+				var bodies []string
+				transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					calls.Add(1)
+					data, err := io.ReadAll(r.Body)
+					if err != nil {
+						return nil, err
+					}
+					bodies = append(bodies, string(data))
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":"down"}`)),
+						Request:    r,
+					}, nil
+				})
+				base, err := url.Parse("http://upstream.invalid")
+				if err != nil {
+					t.Fatalf("parse upstream URL: %v", err)
+				}
+				h := New(Options{
+					Proxy:    proxy.New(proxy.Config{Upstream: base, Transport: transport}),
+					Logger:   logger,
+					Admitter: &fakeAdmitter{},
+					Resolve:  modelWeight("glm-5.3:dev", tc.weight),
+					Retry:    Retry{Attempts: 3, BaseDelay: time.Second, MaxBodyBytes: bound, Jitter: func() float64 { return 0 }},
+				})
+
+				rec := do(t, h, body)
+
+				if rec.Code != http.StatusServiceUnavailable {
+					t.Fatalf("client status = %d, want %d: an oversized body is served without retry", rec.Code, http.StatusServiceUnavailable)
+				}
+				if got := calls.Load(); got != 1 {
+					t.Errorf("upstream attempts = %d, want 1: the retry is disabled", got)
+				}
+				if len(bodies) != 1 {
+					t.Fatalf("upstream bodies seen = %d, want 1", len(bodies))
+				}
+				if got := len(bodies[0]); got != len(body) {
+					t.Errorf("upstream body length = %d, want the request body %d bytes streamed untouched", got, len(body))
+				}
+				if !strings.Contains(logs.String(), "retry disabled") {
+					t.Errorf("no WARN naming the downgraded request:\n%s", logs.String())
+				}
+				if !strings.Contains(logs.String(), "replay_bytes=64") {
+					t.Errorf("the downgrade line has no replay bound:\n%s", logs.String())
+				}
+			})
+		})
+	}
+}
+
+// TestRetryReplaysBodyAtTheBound is the other side of the bound: a body that
+// fits exactly is fully held, so it is replayed and the retry still happens.
+func TestRetryReplaysBodyAtTheBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		body := `{"model":"glm-5.3:dev"}`
+		var calls atomic.Int64
+		var bodies []string
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			bodies = append(bodies, string(data))
+			if calls.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":"down"}`)),
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: ok\n\n")),
+				Request:    r,
+			}, nil
+		})
+		base, err := url.Parse("http://upstream.invalid")
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 2, BaseDelay: time.Second, MaxBodyBytes: len(body), Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, body)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Errorf("upstream attempts = %d, want 2: a body at the bound is still replayable", got)
+		}
+		for i, got := range bodies {
+			if got != body {
+				t.Errorf("attempt %d body = %q, want %q", i+1, got, body)
+			}
+		}
+	})
+}
+
+// TestBackoffBeatsShorterRetryAfter pins the direction of the Retry-After rule
+// the timing tests otherwise miss: the header can only lengthen a wait, so a
+// provider asking for a quick retry does not shorten slotgate's own backoff.
+func TestBackoffBeatsShorterRetryAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{{Status: http.StatusTooManyRequests, RetryAfter: time.Second}},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			// Jitter 0 halves the 4s base delay, so the backoff is 2s against a
+			// 1s Retry-After.
+			Retry: Retry{Attempts: 2, BaseDelay: 4 * time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		start := time.Now()
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+		took := time.Since(start)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d; body %q", rec.Code, http.StatusOK, rec.Body.String())
+		}
+		if took < 2*time.Second {
+			t.Errorf("retry waited %v, want at least the 2s backoff even though Retry-After asked for 1s", took)
+		}
+		if n := len(u.Events()); n != 2 {
+			t.Errorf("upstream attempts = %d, want 2", n)
+		}
+	})
+}
+
+// TestRetryAfterCeiling pins the clamp on an honoured Retry-After: an upstream
+// asking for a day cannot pin the request for a day, and the ceiling follows
+// retry.max_delay_ms when that is above the 10 minute floor.
+func TestRetryAfterCeiling(t *testing.T) {
+	tests := []struct {
+		name     string
+		maxDelay time.Duration
+		want     time.Duration
+	}{
+		{name: "floor applies", maxDelay: 15 * time.Second, want: 10 * time.Minute},
+		{name: "raised by max_delay", maxDelay: 30 * time.Minute, want: 30 * time.Minute},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logger, logs := captureLogger()
+				u := upstreamtest.New(t, upstreamtest.Options{
+					Limit:  5,
+					Chunks: 1,
+					Faults: []upstreamtest.Fault{{Status: http.StatusTooManyRequests, RetryAfter: 24 * time.Hour}},
+				})
+				base, err := url.Parse(u.URL())
+				if err != nil {
+					t.Fatalf("parse upstream URL: %v", err)
+				}
+				h := New(Options{
+					Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+					Logger: logger,
+					Retry:  Retry{Attempts: 2, BaseDelay: time.Nanosecond, MaxDelay: tc.maxDelay, Jitter: func() float64 { return 0 }},
+				})
+
+				start := time.Now()
+				rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+				took := time.Since(start)
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("client status = %d, want %d; body %q", rec.Code, http.StatusOK, rec.Body.String())
+				}
+				if took != tc.want {
+					t.Errorf("retry waited %v, want the %v ceiling on a day-long Retry-After", took, tc.want)
+				}
+				if !strings.Contains(logs.String(), "Retry-After exceeds the honoured ceiling") {
+					t.Errorf("no WARN naming the clamped wait:\n%s", logs.String())
+				}
+			})
+		})
+	}
+}
+
+// TestRetryCoversTransportErrors pins the 502 the proxy's ErrorHandler writes
+// when the transport itself fails: it is a body-less retryable attempt, so the
+// retry absorbs it and the next success is what the client sees.
+func TestRetryCoversTransportErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int64
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				return nil, errors.New("dial upstream: connection refused")
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: ok\n\n")),
+				Request:    r,
+			}, nil
+		})
+		base, err := url.Parse("http://upstream.invalid")
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 2, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d after the transport error was retried; body %q", rec.Code, http.StatusOK, rec.Body.String())
+		}
+		if got := rec.Body.String(); got != "data: ok\n\n" {
+			t.Errorf("client body = %q, want the successful attempt's stream", got)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Errorf("upstream attempts = %d, want 2: the 502 written by the proxy is retryable", got)
+		}
+	})
+}
+
+// TestBackgroundRetryWaitsBehindPrimaries is the end-to-end ordering rule for a
+// background request that has to retry through a real provider 429: while its
+// backoff runs it is not in the queue, and when it is re-admitted it goes to the
+// back of the line, so a queued primary that arrived later is served first. The
+// client still gets its 200 on the second attempt.
+func TestBackgroundRetryWaitsBehindPrimaries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hold := make(chan struct{})
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Hold:   hold,
+			// The background request's first attempt is the provider's real
+			// capacity rejection.
+			Faults: []upstreamtest.Fault{{
+				Status: http.StatusTooManyRequests,
+				Body:   upstreamtest.FailureBody(5, 2, 4, "interactive", 1),
+			}},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		// Capacity for exactly one request: every other request queues, so
+		// admission order is the only thing deciding who runs next.
+		pool, err := limiter.NewPool(2)
+		if err != nil {
+			t.Fatalf("limiter.NewPool(2): %v", err)
+		}
+		h := New(Options{
+			Proxy:    proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger:   slog.New(slog.DiscardHandler),
+			Admitter: limiter.NewGate(newBucket(t), pool),
+			Budget:   pool,
+			Resolve:  NewWeigher(resolvedTable(t).Weight, nil).Resolve,
+			HoldWarn: -1,
+			// Jitter 0 halves the 2s base delay to a 1s backoff.
+			Retry: Retry{Attempts: 2, BaseDelay: 2 * time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		// post runs one completion and sends the response when it is done, so
+		// every assertion stays on the test goroutine.
+		post := func(model, kind string) <-chan *httptest.ResponseRecorder {
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(chatBody(model)))
+				req.Header.Set("Content-Type", "application/json")
+				if kind != "" {
+					req.Header.Set(KindHeaderName, kind)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				done <- rec
+			}()
+			return done
+		}
+
+		// The background request is admitted first and absorbed once.
+		bg := post("bg:dev", KindTitle)
+		synctest.Wait()
+		if got := len(u.Events()); got != 1 {
+			t.Fatalf("upstream attempts before the backoff = %d, want the background request's 1", got)
+		}
+		if got := u.Events()[0].Status; got != http.StatusTooManyRequests {
+			t.Fatalf("background attempt status = %d, want the injected 429", got)
+		}
+		if got := pool.Waiting(); got != 0 {
+			t.Fatalf("queued requests during the backoff = %d, want 0: no slot is held while waiting", got)
+		}
+
+		// A primary takes the whole budget and holds it.
+		p1 := post("p:dev", "")
+		synctest.Wait()
+		if got := pool.InUse(); got != pool.Capacity() {
+			t.Fatalf("local InUse with one primary admitted = %d, want %d", got, pool.Capacity())
+		}
+
+		// The backoff ends with the budget still full, so the retry queues
+		// behind the primary rather than going upstream.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := pool.Waiting(); got != 1 {
+			t.Fatalf("queued requests after the background backoff = %d, want the retry", got)
+		}
+		if got := u.Stats().Accepted; got != 1 {
+			t.Fatalf("upstream admissions after the backoff = %d, want only the primary's: the retry waits for capacity", got)
+		}
+
+		// A primary queued after the background retry must still go first.
+		p2 := post("p:dev", "")
+		synctest.Wait()
+		if got := pool.Waiting(); got != 2 {
+			t.Fatalf("queued requests = %d, want the background retry and the primary", got)
+		}
+
+		close(hold)
+		for _, done := range []<-chan *httptest.ResponseRecorder{p1, p2, bg} {
+			if rec := <-done; rec.Code != http.StatusOK {
+				t.Errorf("client status = %d, want %d; body %q", rec.Code, http.StatusOK, rec.Body.String())
+			}
+		}
+
+		var order []string
+		for _, ev := range u.Events() {
+			order = append(order, ev.Model)
+		}
+		want := []string{"bg:dev", "p:dev", "p:dev", "bg:dev"}
+		if !slices.Equal(order, want) {
+			t.Errorf("upstream request order = %v, want %v: the background retry must follow the primaries", order, want)
+		}
+		if got := u.Events()[len(want)-1].Status; got != http.StatusOK {
+			t.Errorf("background retry status = %d, want %d", got, http.StatusOK)
 		}
 	})
 }

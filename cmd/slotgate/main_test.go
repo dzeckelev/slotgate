@@ -349,3 +349,78 @@ func TestNewLoggerHonoursFormatAndLevel(t *testing.T) {
 		t.Errorf("text log line = %q, want msg=kept with status=200", out)
 	}
 }
+
+// TestSlotsCountsInFlightModels is the runtime wiring check for the per-model
+// counters: they live on the handler that serves /v1, so /slots only reports them
+// when both routes share that handler. Two handler instances would answer with
+// an empty models map however busy the process is.
+func TestSlotsCountsInFlightModels(t *testing.T) {
+	const model = "glm-5.3:dev"
+	hold := make(chan struct{})
+	started := make(chan struct{}, 1)
+	u := upstreamtest.New(t, upstreamtest.Options{
+		Limit:   5,
+		Chunks:  1,
+		Hold:    hold,
+		Started: started,
+	})
+	upstream, err := url.Parse(u.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := limiter.NewPool(4)
+	if err != nil {
+		t.Fatalf("limiter.NewPool(4): %v", err)
+	}
+	table, err := config.Defaults().Table()
+	if err != nil {
+		t.Fatalf("config.Defaults().Table(): %v", err)
+	}
+	srv := httptest.NewTestServer(t, newHandlerWithTransport(
+		upstream, u.Client().Transport, table, slog.New(slog.DiscardHandler), pool,
+		config.Starts{PerMinute: 20, Burst: 8}, 0, config.Defaults().Retry,
+	))
+	client := srv.Client()
+
+	// The double holds the response, so the request is in flight while /slots
+	// is read.
+	done := make(chan error, 1)
+	go func() {
+		resp, err := client.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"`+model+`"}`))
+		if err != nil {
+			done <- err
+			return
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("POST /v1 finished before it was reported in flight: %v", err)
+	case <-started:
+		// The request holds its slot and is suspended in the double, which is
+		// exactly when the handler's per-model counter is set.
+	case <-time.After(5 * time.Second):
+		t.Fatal("POST /v1 never reached the upstream")
+	}
+
+	resp, err := client.Get(srv.URL + "/slots")
+	if err != nil {
+		t.Fatalf("GET /slots: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var slots gate.Slots
+	if err := json.Unmarshal(body, &slots); err != nil {
+		t.Fatalf("GET /slots body %q is not JSON: %v", body, err)
+	}
+	if got, want := slots.Models[model], int64(1); got != want {
+		t.Errorf("GET /slots models = %v, want %d in flight for %q", slots.Models, want, model)
+	}
+
+	close(hold)
+	if err := <-done; err != nil {
+		t.Errorf("POST /v1: %v", err)
+	}
+}

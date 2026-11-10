@@ -53,7 +53,8 @@ starts:
 #
 # `base_delay_ms` is the first backoff; each later attempt doubles it, capped by
 # `max_delay_ms` (0 means no cap), with jitter, or the wait a `Retry-After`
-# header asks for when that is longer.
+# header asks for when that is longer. An honoured Retry-After is clamped to
+# `max(max_delay_ms, 10 minutes)`, so raising `max_delay_ms` raises that ceiling.
 retry:
   attempts: 3
   base_delay_ms: 800

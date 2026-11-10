@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"slotgate/internal/config"
 	"slotgate/internal/limiter"
 )
 
@@ -36,6 +37,12 @@ type Retry struct {
 	BaseDelay time.Duration
 	// MaxDelay caps the exponential backoff. Zero means no cap.
 	MaxDelay time.Duration
+	// MaxBodyBytes bounds the request body held for replay. Zero means
+	// DefaultMaxBodyBytes, the same scale as the weigher's peek bound. A body
+	// beyond the bound is not buffered at all: that request is served with the
+	// retry disabled and its body streamed untouched, so the memory a request
+	// can pin is bounded whether or not it queues.
+	MaxBodyBytes int
 	// Jitter returns a value in [0, 1) that scales the backoff down to between a
 	// half and the full delay. A nil Jitter uses math/rand/v2, so concurrent
 	// requests do not retry in lockstep.
@@ -99,6 +106,37 @@ func (r Retry) jitter() float64 {
 		return r.Jitter()
 	}
 	return rand.Float64()
+}
+
+// retryAfterCeiling is the shortest ceiling on a honoured Retry-After. Without
+// one, a misbehaving upstream can pin a request for as long as it likes with
+// `Retry-After: 86400`. It is a floor on the ceiling, not a low hard cap: a
+// MaxDelay above it raises the ceiling, so a deployment that wants a longer
+// absorb window can ask for one through retry.max_delay_ms.
+const retryAfterCeiling = 10 * time.Minute
+
+// maxRetryAfter is the longest Retry-After the retry honours: max(MaxDelay, 10
+// minutes), so raising the backoff cap raises the ceiling with it.
+func (r Retry) maxRetryAfter() time.Duration {
+	if r.MaxDelay > retryAfterCeiling {
+		return r.MaxDelay
+	}
+	return retryAfterCeiling
+}
+
+// DefaultMaxBodyBytes bounds the request body held for replay when
+// MaxBodyBytes is zero. It reuses the weigher's peek scale: a body that large
+// already costs the same order of memory on the peek path, so replaying a
+// request does not raise the ceiling on what one request can pin.
+const DefaultMaxBodyBytes = MaxPeekDefault
+
+// maxBodyBytes is the effective replay bound, always positive so a bad setting
+// cannot disable the retry for every request.
+func (r Retry) maxBodyBytes() int {
+	if r.MaxBodyBytes > 0 {
+		return r.MaxBodyBytes
+	}
+	return DefaultMaxBodyBytes
 }
 
 // concurrencyCode is the provider's code for the capacity rejection slotgate
@@ -173,18 +211,18 @@ const maxRetryBody = 64 << 10
 //
 // A 429 is retried only when it is the capacity rejection. The provider
 // documents exactly one 429 shape, so a body that does not parse as that shape
-// is still retried; a body that parses and names a different code is not, and
-// the client gets the provider's answer unchanged.
+// is still retried; a body that names a different code is not, and the client
+// gets the provider's answer unchanged.
+//
+// A truncated body is always retried. Its tail was dropped, so it can never be
+// replayed to the client, and the provider's Content-Length would advertise
+// bytes that are gone. Whether an oversized 429 is the client's answer is
+// decided earlier, by attemptWriter while nothing has been dropped yet.
 func retryBody(status int, body []byte, truncated bool) bool {
 	if status != http.StatusTooManyRequests {
 		return true
 	}
 	if truncated {
-		// A body larger than the bound cannot be parsed, but it is still a
-		// 429: the provider documents exactly one 429 shape, so it is treated
-		// like an unparseable body and retried. Forwarding it is not an
-		// option, because only the held prefix survived, and the provider's
-		// Content-Length would advertise bytes that were dropped.
 		return true
 	}
 	code, ok := parseProviderCode(body)
@@ -192,6 +230,24 @@ func retryBody(status int, body []byte, truncated bool) bool {
 		return true
 	}
 	return code == concurrencyCode
+}
+
+// forwardable reports whether a 429's held prefix already proves the attempt is
+// not the capacity rejection, so it is the client's answer rather than something
+// to absorb. Only a 429 is ever forwarded this way: a 5xx has no provider answer
+// to preserve.
+//
+// It is only sound while the whole body is still available, which is why
+// attemptWriter asks it once, at the first overrun, on the prefix that write
+// leaves behind. Once bytes have been dropped the answer no longer describes the
+// body the client would receive, so the attempt can only be retried or answered
+// with slotgate's own error.
+func forwardable(status int, prefix []byte) bool {
+	if status != http.StatusTooManyRequests {
+		return false
+	}
+	code, ok := scanCode(prefix)
+	return ok && code != "" && code != concurrencyCode
 }
 
 // attemptWriter writes one upstream attempt to the client. It owns its header
@@ -269,21 +325,41 @@ func (w *attemptWriter) Write(p []byte) (int, error) {
 		// net/http writes an implicit 200 on the first body byte.
 		w.WriteHeader(http.StatusOK)
 	}
-	if !w.committed {
-		// A swallowed retryable response: keep a bounded prefix for
-		// calibration and report the whole write as accepted, so the proxy
-		// finishes the attempt instead of treating it as a broken client.
-		if n := maxRetryBody - w.body.Len(); n > 0 {
-			w.body.Write(p[:min(len(p), n)])
-			if len(p) > n {
-				w.truncated = true
-			}
-		} else {
-			w.truncated = true
-		}
+	if w.committed {
+		return w.dst.Write(p)
+	}
+	// A swallowed retryable response: keep a bounded prefix for calibration
+	// and report the whole write as accepted, so the proxy finishes the
+	// attempt instead of treating it as a broken client.
+	room := maxRetryBody - w.body.Len()
+	if len(p) <= room {
+		w.body.Write(p)
 		return len(p), nil
 	}
-	return w.dst.Write(p)
+	// This is the first write past the bound, which is the only moment at which
+	// the whole body is still available: nothing has been dropped yet. Add the
+	// bytes this write would keep and decide once. A prefix that already names
+	// a code the retry does not absorb means the attempt is the client's answer,
+	// so the held prefix and the rest of this same write go out in order and the
+	// provider's framing stays exact. A later write cannot re-open the decision:
+	// the prefix is frozen and the dropped bytes are gone.
+	if !w.truncated {
+		if room > 0 {
+			w.body.Write(p[:room])
+		}
+		if forwardable(w.code, w.body.Bytes()) {
+			w.commit(w.code)
+			_, _ = w.dst.Write(w.body.Bytes())
+			w.body.Reset()
+			_, err := w.dst.Write(p[room:])
+			return len(p), err
+		}
+	}
+	// Bytes past the bound are dropped from here on, so the attempt can only be
+	// retried or answered with slotgate's own error body, never forwarded short
+	// against the provider's Content-Length.
+	w.truncated = true
+	return len(p), nil
 }
 
 // FlushError is what http.ResponseController uses. A swallowed attempt is not
@@ -333,20 +409,38 @@ func commitHeader(dst, src http.Header) {
 // bytes. It is only built when more than one attempt is configured; with no
 // retry the request body streams through untouched. The bytes are held for the
 // life of the request, which is the price of replaying a retried upload.
+//
+// Only a fully held body is ever replayed. A body beyond the replay bound is not
+// buffered at all: capped marks that request, and the handler serves it with the
+// retry disabled so its body streams through untouched.
 type bodyReplay struct {
 	body []byte
 	has  bool
+	// capped reports that the body was too large to hold, so no attempt can be
+	// replayed and the request gets one attempt.
+	capped bool
 }
 
-// newBodyReplay reads the request body and closes it. The bytes are held only
-// for the duration of the request.
-func newBodyReplay(r *http.Request) (*bodyReplay, error) {
+// newBodyReplay reads the request body and closes it, keeping at most limit
+// bytes. The bytes are held only for the duration of the request.
+//
+// A body beyond the bound is left unread past the point that proves its size:
+// what was read goes back in front of the remaining stream, so the single
+// attempt forwards the body byte for byte, exactly as the no-retry path does.
+func newBodyReplay(r *http.Request, limit int) (*bodyReplay, error) {
 	if r.Body == nil || r.Body == http.NoBody {
 		return &bodyReplay{}, nil
 	}
-	data, err := io.ReadAll(r.Body)
+	// One byte past the bound is enough to tell an oversized body apart from a
+	// held one, without reading the rest of it into memory.
+	data, err := io.ReadAll(io.LimitReader(r.Body, int64(limit)+1))
 	if err != nil {
 		return nil, fmt.Errorf("read request body: %w", err)
+	}
+	if len(data) > limit {
+		rest := r.Body
+		r.Body = &peekedBody{Reader: io.MultiReader(bytes.NewReader(data), rest), Closer: rest}
+		return &bodyReplay{capped: true}, nil
 	}
 	if err := r.Body.Close(); err != nil {
 		return nil, fmt.Errorf("close request body: %w", err)
@@ -394,6 +488,45 @@ func parseProviderCode(body []byte) (string, bool) {
 	return envelope.Error.Code, true
 }
 
+// scanCode reads the first "code" string member out of a JSON prefix that may
+// end mid-object, which is what a 429 body cut at the held bound looks like.
+// The prefix is a valid JSON document only up to the cut, so it is scanned
+// rather than decoded: a quote inside a string is escaped, so a bare `"code"`
+// can only be a member name, and a value the prefix cuts in half is reported as
+// no code at all.
+func scanCode(prefix []byte) (string, bool) {
+	const key = `"code"`
+	for rest := prefix; ; {
+		i := bytes.Index(rest, []byte(key))
+		if i < 0 {
+			return "", false
+		}
+		rest = bytes.TrimLeft(rest[i+len(key):], " \t\r\n:")
+		if len(rest) > 0 && rest[0] == '"' {
+			if end := endOfString(rest); end > 0 {
+				var code string
+				if err := json.Unmarshal(rest[:end], &code); err == nil {
+					return code, true
+				}
+			}
+		}
+	}
+}
+
+// endOfString returns the length of the JSON string literal s starts with,
+// closing quote included, or 0 when the prefix ends before that quote.
+func endOfString(s []byte) int {
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++ // the escaped byte cannot end the string
+		case '"':
+			return i + 1
+		}
+	}
+	return 0
+}
+
 // parseProviderReport reads the error object of a 429 body. It reports false
 // when the body carries none of the slot fields: an empty prefix or a body of a
 // different shape is not a calibration signal.
@@ -416,7 +549,7 @@ func parseProviderReport(body []byte) (providerReport, bool) {
 
 // slotsPerUnit is config.WeightScale: capacity and weights are scaled by 2 so
 // the limiter works in integers, while the provider reports whole slots.
-const slotsPerUnit = 2
+const slotsPerUnit = config.WeightScale
 
 // localView is slotgate's own scaled budget expressed in the provider's units.
 type localView struct {
@@ -489,8 +622,17 @@ func (c *calibration) Absorbed429() int64 {
 
 // observe records one absorbed 429. reportOK is false when the body did not
 // carry the provider's slot fields, in which case only the absorbed count
-// moves. The mismatch warning compares the provider's numbers with the local
-// budget at the moment of the rejection, after the slot was released.
+// moves.
+//
+// The two comparisons are deliberately different levels. `slots_in_use` is the
+// number slotgate can be wrong about: a disagreement means the local view of the
+// ledger has drifted, so it is a WARN. The provider's `limit` is not a slotgate
+// number at all: RESEARCH.md section 2.3 recommends running below the documented
+// limit (5 slots, capacity 4), and with that tuning every absorbed 429 would warn
+// for a reason the operator chose on purpose. A limit that differs from local
+// capacity is therefore reported at INFO, with the numbers, and withheld from
+// the warning signal. The comparison is against the local budget at the moment of
+// the rejection, after the slot was released.
 func (c *calibration) observe(report providerReport, reportOK bool) {
 	c.mu.Lock()
 	c.absorbed++
@@ -506,17 +648,20 @@ func (c *calibration) observe(report providerReport, reportOK bool) {
 	if !ok {
 		return
 	}
-	if math.Abs(report.Limit-local.capacity) < 0.001 &&
-		math.Abs(report.SlotsInUse-local.inUse) < 0.001 {
-		return
-	}
-	c.logger.Warn("provider 429 disagrees with local slot view",
+	fields := []any{
 		slog.Float64("provider_limit", report.Limit),
 		slog.Float64("provider_slots_in_use", report.SlotsInUse),
 		slog.Float64("provider_slots_requested", report.SlotsRequested),
 		slog.Float64("local_capacity", local.capacity),
 		slog.Float64("local_in_use", local.inUse),
-	)
+	}
+	if math.Abs(report.SlotsInUse-local.inUse) >= 0.001 {
+		c.logger.Warn("provider slots_in_use disagrees with local slot view", fields...)
+		return
+	}
+	if math.Abs(report.Limit-local.capacity) >= 0.001 {
+		c.logger.Info("provider limit differs from local capacity", fields...)
+	}
 }
 
 // slotLease is the request's hold on the weighted budget. The retry loop gives

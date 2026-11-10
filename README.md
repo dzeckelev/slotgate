@@ -49,12 +49,26 @@ slot is given back for the whole backoff and taken again afterwards, so a reques
 waiting to retry does not idle capacity; a retry does not spend a second request-start
 token.
 
+`Retry-After` can only lengthen a wait, never shorten the backoff, and an honoured
+value is clamped to `max(retry.max_delay_ms, 10 minutes)`: an upstream that answers
+`Retry-After: 86400` costs ten minutes of patience, not a day, and the clamp is logged
+at `WARN`. Raising `retry.max_delay_ms` above ten minutes raises the ceiling with it.
+
+The request body is held for the life of a retried request so every attempt sends the
+same bytes. That hold is bounded by the 32 MiB peek scale: a body over the bound is not
+buffered at all, and the request is served with the retry disabled and its body
+streamed untouched, logged at `WARN` on the first occurrence and every thousandth
+afterwards. The bound applies whether or not the request queues, so the traffic the
+weigher exempts from the budget cannot pin unbounded memory either.
+
 A 429 is retried only when it is the provider's capacity rejection, carrying
 `code: "concurrency_limit_exceeded"`. A 429 for another reason, such as a token or
 spend rate limit, is not a capacity signal slotgate can absorb: it is forwarded to the
 client unchanged, with one upstream attempt. A 429 body that does not parse, or that
 carries no `code`, is still retried, because the provider documents exactly one 429
-shape.
+shape. A body past the 64 KiB retry bound is not decoded, but the held prefix is
+scanned for the code, so an oversized 429 naming another code is forwarded whole —
+prefix and live tail — rather than retried.
 
 `400`, `402`, `403` and `404` are forwarded unchanged and never retried. Once any
 response byte has reached the client the attempt is committed, so a failure after that
@@ -66,8 +80,16 @@ status and a slotgate JSON error naming the attempt count:
 {"error":{"type":"slotgate_retries_exhausted","attempts":3,"code":"concurrency_limit_exceeded","limit":5,"slots_requested":2,"slots_in_use":5}}
 ```
 
-A 429 body's `limit`, `slots_requested` and `slots_in_use` also feed `/slots`, and a
-warning is logged when they disagree with slotgate's own view of the budget.
+`attempts` counts attempts, not wire requests. Each attempt rewinds the buffered body
+and sets `r.GetBody`, which lets `http.Transport` transparently re-send a request whose
+keep-alive connection the upstream closed (`net/http: server closed idle connection`)
+inside that one attempt, so two wire requests can share one logged attempt.
+
+A 429 body's `slots_in_use` also feeds `/slots`. A disagreement between it and
+slotgate's own view of the budget is logged at `WARN`, because that is the number the
+local ledger can be wrong about. The provider's `limit` is compared separately and only
+at `INFO`: running below the documented limit (capacity 4 against a 5-slot plan) is the
+tuning RESEARCH.md section 2.3 recommends, not drift.
 
 Each proxied model request emits one structured log line with `model`, `weight`,
 `waited_ms`, `status`, `upstream_ms`, `attempts` and `bytes`. `log.format` selects

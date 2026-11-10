@@ -25,7 +25,7 @@ const heavyRequests = 20
 // slot at a time instead of in heavy-weight blocks.
 const burstModel = "unlisted:dev"
 
-// chatBody is a minimal [OI] chat request naming model.
+// chatBody is a minimal OpenAI chat request naming model.
 func chatBody(model string) string {
 	return `{"model":"` + model + `","messages":[]}`
 }

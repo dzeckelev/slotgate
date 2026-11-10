@@ -1,5 +1,5 @@
 // Command slotgate is a local weighted-concurrency gate in front of an
-// [OI]-compatible provider. It streams /v1 requests through to the upstream;
+// OpenAI-compatible provider. It streams /v1 requests through to the upstream;
 // the weighted semaphore and start bucket admit them, and a provider failure
 // before any response byte reaches the client is retried internally
 // (RESEARCH.md section 5.5).
@@ -193,17 +193,11 @@ func newHandlerWithTransport(upstream *url.URL, transport http.RoundTripper, tab
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, "ok")
 	})
-	mux.Handle("/slots", gate.New(gate.Options{
-		Proxy:       proxied,
-		Logger:      logger,
-		Admitter:    admitter,
-		Budget:      pool,
-		Calibration: calibration,
-		Resolve:     weigher.Resolve,
-		HoldWarn:    holdWarnAfter,
-	}))
-	// Never log headers: the Authorization value is a secret slotgate must not see.
-	mux.Handle("/v1/", gate.New(gate.Options{
+	// One handler serves both routes: the per-model in-flight counts live on it,
+	// and /slots has to read the map the /v1 route writes. /slots is answered
+	// before admission, so sharing the handler does not expose it to the queue,
+	// and it never reaches the proxy, so the retry policy cannot apply to it.
+	g := gate.New(gate.Options{
 		Proxy:       proxied,
 		Logger:      logger,
 		Admitter:    admitter,
@@ -212,6 +206,9 @@ func newHandlerWithTransport(upstream *url.URL, transport http.RoundTripper, tab
 		Resolve:     weigher.Resolve,
 		HoldWarn:    holdWarnAfter,
 		Retry:       retryPolicy,
-	}))
+	})
+	mux.Handle("/slots", g)
+	// Never log headers: the Authorization value is a secret slotgate must not see.
+	mux.Handle("/v1/", g)
 	return mux
 }

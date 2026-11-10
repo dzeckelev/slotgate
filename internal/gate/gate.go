@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"slotgate/internal/limiter"
@@ -73,11 +74,6 @@ type Budget interface {
 	OldestWait() time.Duration
 }
 
-// A Calibration reports what the provider's 429 bodies revealed, for /slots
-// (RESEARCH.md section 8). NewCalibration supplies the implementation the retry
-// layer writes to; a nil Calibration reports the "not seen yet" state, zero.
-// (The interface itself is declared in retry.go, next to its implementation.)
-
 // Options configures a Handler.
 type Options struct {
 	// Proxy is the pass-through proxy; it is required.
@@ -90,7 +86,10 @@ type Options struct {
 	// Budget, when non-nil, is served at /slots. A nil Budget serves no
 	// /slots route; when set, the report is never admitted.
 	Budget Budget
-	// Calibration, when non-nil, adds the provider's 429 signals to /slots.
+	// Calibration, when non-nil, adds the provider's 429 signals to /slots
+	// (RESEARCH.md section 8). NewCalibration supplies the implementation the
+	// retry layer writes to; a nil Calibration reports the "not seen yet"
+	// state, zero.
 	Calibration Calibration
 	// Resolve reports the model and scaled slot weight of a request. It must
 	// return weight 0 for requests that must not queue, such as GETs and
@@ -124,6 +123,12 @@ type Handler struct {
 	// the admission and release paths, never while streaming.
 	mu     sync.Mutex
 	models map[string]int64
+
+	// replayCapped counts requests whose body was too large to hold for a
+	// retry, so they were served with the retry disabled. It drives a WARN that
+	// is emitted on the first occurrence and then periodically, following the
+	// weigher's peek-bound warning: the downgrade is rare but consequential.
+	replayCapped atomic.Int64
 }
 
 // New returns a Handler that serves /v1/* through opt.Proxy.
@@ -223,6 +228,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Every attempt that ends in a retryable failure gives the weighted slot back
 // before the backoff and takes it again afterwards, so a request waiting to
 // retry does not hold capacity another request could use.
+//
+// A request body too large to hold for replay is served with a single attempt
+// and its body streamed untouched, and an honoured Retry-After is clamped to the
+// retry's ceiling so a misbehaving upstream cannot pin the request indefinitely.
 func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease, attempts *int) {
 	maxAttempts := h.retry.attempts()
 	if maxAttempts < 2 {
@@ -233,10 +242,21 @@ func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease, atte
 		return
 	}
 
-	replay, err := newBodyReplay(r)
+	replay, err := newBodyReplay(r, h.retry.maxBodyBytes())
 	if err != nil {
 		h.logger.Info("request body unreadable", "method", r.Method, "path", r.URL.Path, "error", err)
 		http.Error(rec, "read request body", http.StatusBadRequest)
+		return
+	}
+	if replay.capped {
+		// The body is too large to hold, so it cannot be replayed: serve the
+		// request with the retry disabled and its body streamed untouched,
+		// exactly as the no-retry path does. The alternative, buffering it
+		// anyway, would let the traffic the weigher exempts from queueing pin
+		// unbounded memory.
+		h.warnReplayCapped(r)
+		*attempts++
+		h.proxy.ServeHTTP(rec, r)
 		return
 	}
 
@@ -264,8 +284,16 @@ func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease, atte
 		}
 
 		delay := h.retry.delay(attempt)
-		if after, ok := retryAfter(aw.header, time.Now()); ok && after > delay {
-			delay = after
+		if after, ok := retryAfter(aw.header, time.Now()); ok {
+			if ceiling := h.retry.maxRetryAfter(); after > ceiling {
+				h.logger.Warn("Retry-After exceeds the honoured ceiling", "method", r.Method,
+					"path", r.URL.Path, slog.Int64("retry_after_ms", after.Milliseconds()),
+					slog.Int64("honoured_ms", ceiling.Milliseconds()))
+				after = ceiling
+			}
+			if after > delay {
+				delay = after
+			}
 		}
 		if err := wait(r.Context(), delay); err != nil {
 			// The client is gone; the write below fails harmlessly, and the
@@ -298,6 +326,23 @@ func (h *Handler) calibrate(status int, body []byte) {
 	}
 	report, reportOK := parseProviderReport(body)
 	obs.observe(report, reportOK)
+}
+
+// warnReplayCapped reports a request whose body was too large to hold for a
+// retry. The WARN is emitted on the first occurrence and then every thousandth,
+// like the weigher's peek-bound warning: the downgrade is rare but
+// consequential, so it must be visible without a line per request. No body
+// content and no header value is logged.
+func (h *Handler) warnReplayCapped(r *http.Request) {
+	n := h.replayCapped.Add(1)
+	if n != 1 && n%1000 != 0 {
+		return
+	}
+	h.logger.Warn("request body beyond replay bound, retry disabled",
+		slog.String("method", r.Method),
+		slog.String("path", r.URL.Path),
+		slog.Int("replay_bytes", h.retry.maxBodyBytes()),
+		slog.Int64("not_replayable_total", n))
 }
 
 // writeFailure answers the client once, with the provider's status, after an
