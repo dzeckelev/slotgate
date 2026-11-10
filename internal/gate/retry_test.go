@@ -870,3 +870,163 @@ func TestPanicInRetriedProxyReportsAttempts(t *testing.T) {
 		t.Errorf("attempts after a proxy panic = %v, want %v", got, want)
 	}
 }
+
+// TestRetryAbandonedWhenClientDisconnects covers the first give-up path: the
+// client goes away during the backoff wait, so the retry answers with the
+// slotgate error naming the attempt count instead of hanging, and the slot is
+// released.
+func TestRetryAbandonedWhenClientDisconnects(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logger, logs := captureLogger()
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{
+				{Status: http.StatusServiceUnavailable},
+				{Status: http.StatusServiceUnavailable},
+				{Status: http.StatusServiceUnavailable},
+			},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: logger,
+			Retry:  Retry{Attempts: 3, BaseDelay: 10 * time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.3:dev"}`))
+		req = req.WithContext(ctx)
+		rec := httptest.NewRecorder()
+
+		// The first attempt fails fast, and the 10s backoff is where the client
+		// leaves.
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.ServeHTTP(rec, req)
+		}()
+		synctest.Wait()
+		cancel()
+		wg.Wait()
+
+		if n := len(u.Events()); n != 1 {
+			t.Errorf("upstream attempts = %d, want 1: the retry never started", n)
+		}
+		assertSlotgateFailure(t, rec, "slotgate_retry_abandoned", 1)
+		if !strings.Contains(logs.String(), "retry abandoned") {
+			t.Errorf("log has no abandoned-retry line:\n%s", logs.String())
+		}
+	})
+}
+
+// TestRetryAbandonedWhenReacquireFails covers the second give-up path: the slot
+// cannot be taken again for the retry, so the client gets the slotgate error
+// rather than a hang, and no capacity is left held.
+func TestRetryAbandonedWhenReacquireFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logger, logs := captureLogger()
+		admitter := &fakeAdmitter{reacquireErr: errors.New("no capacity")}
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{
+				{Status: http.StatusServiceUnavailable},
+				{Status: http.StatusServiceUnavailable},
+				{Status: http.StatusServiceUnavailable},
+			},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:    proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger:   logger,
+			Admitter: admitter,
+			Resolve:  modelWeight("glm-5.3:dev", 2),
+			Retry:    Retry{Attempts: 3, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if n := len(u.Events()); n != 1 {
+			t.Errorf("upstream attempts = %d, want 1: the retry was not admitted", n)
+		}
+		assertSlotgateFailure(t, rec, "slotgate_retry_abandoned", 1)
+		if got := admitter.released.Load(); got != 1 {
+			t.Errorf("releases = %d, want 1: the first attempt's slot must come back", got)
+		}
+		if !strings.Contains(logs.String(), "retry not admitted") {
+			t.Errorf("log has no unadmitted-retry line:\n%s", logs.String())
+		}
+	})
+}
+
+// TestFailureAnswerDropsProviderFraming pins the header hygiene of
+// writeFailure: the answer is slotgate's own JSON, so neither the provider's
+// Content-Length nor its Content-Encoding describes it, even when the held
+// attempt was a gzip-compressed error.
+func TestFailureAnswerDropsProviderFraming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header: http.Header{
+					"Content-Encoding": []string{"gzip"},
+					"Content-Length":   []string{"4096"},
+					"Content-Type":     []string{"application/json"},
+					"Retry-After":      []string{"0"},
+				},
+				Body:    io.NopCloser(strings.NewReader("not gzip at all")),
+				Request: r,
+			}, nil
+		})
+		base, err := url.Parse("http://upstream.test")
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			// One retry, so the loop runs and the single failing attempt is
+			// answered by writeFailure.
+			Retry: Retry{Attempts: 2, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		assertSlotgateFailure(t, rec, "slotgate_retries_exhausted", 2)
+		if got := rec.Header().Get("Content-Encoding"); got != "" {
+			t.Errorf("Content-Encoding = %q, want none: the body is slotgate's plain JSON", got)
+		}
+		if got := rec.Header().Get("Content-Length"); got == "4096" {
+			t.Errorf("Content-Length = %q, want the provider's value dropped", got)
+		}
+	})
+}
+
+// assertSlotgateFailure checks that the client got one slotgate JSON error of
+// kind with the given attempt count.
+func assertSlotgateFailure(t *testing.T, rec *httptest.ResponseRecorder, kind string, attempts int) {
+	t.Helper()
+	var payload struct {
+		Error struct {
+			Type     string `json:"type"`
+			Attempts int    `json:"attempts"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("client body is not the documented JSON error: %v; body %q", err, rec.Body.String())
+	}
+	if payload.Error.Type != kind {
+		t.Errorf("error type = %q, want %q", payload.Error.Type, kind)
+	}
+	if payload.Error.Attempts != attempts {
+		t.Errorf("error attempts = %d, want %d", payload.Error.Attempts, attempts)
+	}
+}

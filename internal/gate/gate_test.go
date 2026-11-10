@@ -25,9 +25,12 @@ type fakeAdmitter struct {
 	weights    []int64
 	priorities []limiter.Priority
 	err        error
-	hold       chan struct{}
-	waited     time.Duration
-	released   atomic.Int64
+	// reacquireErr is what Reacquire fails with; Acquire keeps using err, so a
+	// test can admit the first attempt and refuse the retry.
+	reacquireErr error
+	hold         chan struct{}
+	waited       time.Duration
+	released     atomic.Int64
 }
 
 func (f *fakeAdmitter) Acquire(ctx context.Context, weight int64, priority limiter.Priority) (release func(), waited time.Duration, err error) {
@@ -68,9 +71,10 @@ func (f *fakeAdmitter) Reacquire(ctx context.Context, weight int64, priority lim
 	f.mu.Lock()
 	f.weights = append(f.weights, weight)
 	f.priorities = append(f.priorities, priority)
+	err := f.reacquireErr
 	f.mu.Unlock()
-	if f.err != nil {
-		return nil, f.err
+	if err != nil {
+		return nil, err
 	}
 	return func() { f.released.Add(1) }, nil
 }

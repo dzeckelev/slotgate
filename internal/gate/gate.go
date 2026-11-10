@@ -303,12 +303,19 @@ func (h *Handler) calibrate(status int, body []byte) {
 // names the attempt count and, when the provider's body carried them, its slot
 // numbers, so a failure is diagnosable from the client side. It never forwards
 // the provider's bytes: the response is slotgate's own JSON error, and only what
-// the provider said about the failure is carried over.
+// the provider said about the failure is carried over. The provider's body
+// framing headers go with its body, so the answer describes itself correctly.
 func (h *Handler) writeFailure(rec *recorder, aw *attemptWriter, attempts int, kind string) {
 	body := failureBody(aw, attempts, kind)
 	header := rec.Header()
 	commitHeader(header, aw.header)
+	// The body is slotgate's own plain JSON, not the provider's bytes, so the
+	// provider's framing headers would misdescribe it: Content-Length would
+	// measure a body that was replaced, and Content-Encoding would tell the
+	// client to decompress a body that was never compressed (the provider's
+	// error may have been gzip when the client asked for that encoding).
 	header.Del("Content-Length")
+	header.Del("Content-Encoding")
 	header.Set("Content-Type", "application/json")
 	rec.WriteHeader(aw.code)
 	if _, err := rec.Write(body); err != nil {
