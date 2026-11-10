@@ -193,11 +193,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// lease releases exactly once whether the retry loop gave the slot back
 		// for a backoff or not.
 		defer h.finish(req.Model, lease.releaseSlot)
-		// The watchdog is armed for exactly the span the slot is held and is
-		// disarmed by the defer above on that same span: it warns about a hold
-		// that outlives the threshold and never releases capacity itself. A
-		// weightless request holds no slot, so it is not watched.
-		defer h.hold.watch(req, r)()
+		// The watchdog follows the slot, not the request: a retry that waits
+		// out a backoff holds no capacity, so that wait must not count toward
+		// the threshold. lease.watch arms it on acquire and disarms it on
+		// release. It warns about a hold that outlives the threshold and never
+		// releases capacity itself. A weightless request holds no slot, so it
+		// is not watched.
+		defer h.watchHold(lease, req, r)()
 	} else {
 		defer lease.releaseSlot()
 	}
@@ -413,6 +415,23 @@ func (h *Handler) abort(w http.ResponseWriter, r *http.Request, err error) {
 	// A cancelled client cannot read the response, but writing it keeps the
 	// handler honest for genuine admission failures.
 	w.WriteHeader(http.StatusRequestTimeout)
+}
+
+// watchHold arms the hold watchdog on the slot the lease holds and returns the
+// function that disarms it. Because the retry loop gives the slot back for each
+// backoff and takes it again afterwards, the watchdog is told about both, so a
+// long backoff is not mistaken for a long hold.
+//
+// The lease callbacks run on this request's own goroutine, on the same path that
+// already calls releaseSlot, so the captured stop needs no synchronisation.
+func (h *Handler) watchHold(lease *slotLease, req Request, r *http.Request) func() {
+	if h.hold == nil {
+		return func() {}
+	}
+	stop := h.hold.watch(req, r)
+	lease.onRelease = func() { stop() }
+	lease.onAcquire = func() { stop = h.hold.watch(req, r) }
+	return func() { stop() }
 }
 
 // holdRequest counts one admitted request for model.

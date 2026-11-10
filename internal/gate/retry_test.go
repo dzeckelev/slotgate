@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -530,6 +531,16 @@ func TestRetryDelayTable(t *testing.T) {
 		{name: "third retry doubles again", retry: Retry{BaseDelay: 800 * time.Millisecond}, n: 3, low: 1600 * time.Millisecond, high: 3200 * time.Millisecond},
 		{name: "cap applies", retry: Retry{BaseDelay: 800 * time.Millisecond, MaxDelay: time.Second}, n: 5, low: 500 * time.Millisecond, high: time.Second},
 		{name: "no base delay", retry: Retry{}, n: 1, low: 0, high: 0},
+		{name: "attempt below the first", retry: Retry{BaseDelay: time.Second}, n: 0, low: 0, high: 0},
+		{
+			// A huge attempt count with no cap would wrap the doubling
+			// negative; it is clamped at the largest Duration instead.
+			name:  "no cap, huge attempt count",
+			retry: Retry{BaseDelay: time.Second},
+			n:     200,
+			low:   math.MaxInt64 / 2,
+			high:  math.MaxInt64,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1029,4 +1040,46 @@ func assertSlotgateFailure(t *testing.T, rec *httptest.ResponseRecorder, kind st
 	if payload.Error.Attempts != attempts {
 		t.Errorf("error attempts = %d, want %d", payload.Error.Attempts, attempts)
 	}
+}
+
+// TestHoldWatchdogPausedAcrossBackoff pins that the hold warning follows the
+// slot, not the request. A request that spends longer backing off than its
+// hold_warn_ms holds no capacity for that time, so it must not warn.
+func TestHoldWatchdogPausedAcrossBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs syncBuffer
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{{
+				Status: http.StatusTooManyRequests,
+				Body:   upstreamtest.FailureBody(5, 1, 2, "interactive", 1),
+			}},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:    proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger:   slog.New(slog.NewJSONHandler(&logs, nil)),
+			Admitter: &fakeAdmitter{},
+			Resolve:  modelWeight("glm-5.3:dev", 2),
+			// The backoff is longer than the hold threshold several times over.
+			Retry:    Retry{Attempts: 3, BaseDelay: 10 * time.Minute, Jitter: func() float64 { return 0 }},
+			HoldWarn: 1 * time.Minute,
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if got := watchLines(t, logs.String()); len(got) != 0 {
+			t.Errorf("hold warnings across the backoff = %+v, want none: the slot was released", got)
+		}
+		if got := h.hold.active(); got != 0 {
+			t.Errorf("held watches after the request = %d, want 0", got)
+		}
+	})
 }

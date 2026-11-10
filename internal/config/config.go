@@ -137,6 +137,11 @@ type Starts struct {
 	Burst     int `yaml:"burst"`
 }
 
+// MaxRetryAttempts bounds retry.attempts. It keeps the exponential backoff
+// chain short enough that its arithmetic cannot overflow, and that a mistyped
+// config cannot turn one request into a long-running retry storm.
+const MaxRetryAttempts = 10
+
 // Retry configures internal retries on 429/5xx.
 type Retry struct {
 	Attempts    int `yaml:"attempts"`
@@ -251,8 +256,10 @@ func (c Config) Validate() error {
 	if c.Starts.Burst <= 0 {
 		return fmt.Errorf("starts.burst must be > 0, got %d", c.Starts.Burst)
 	}
-	if c.Retry.Attempts < 1 {
-		return fmt.Errorf("retry.attempts must be >= 1, got %d", c.Retry.Attempts)
+	// The cap keeps the backoff chain bounded even with max_delay_ms unset,
+	// where the exponential term keeps doubling.
+	if c.Retry.Attempts < 1 || c.Retry.Attempts > MaxRetryAttempts {
+		return fmt.Errorf("retry.attempts must be between 1 and %d, got %d", MaxRetryAttempts, c.Retry.Attempts)
 	}
 	if c.Retry.BaseDelayMS < 0 || c.Retry.MaxDelayMS < 0 {
 		return errors.New("retry delays must be >= 0")

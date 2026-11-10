@@ -54,12 +54,18 @@ func (r Retry) attempts() int {
 // exponential term doubles per retry, is capped by MaxDelay, and is jittered
 // down by up to half so a burst of requests does not retry together.
 func (r Retry) delay(n int) time.Duration {
-	if r.BaseDelay <= 0 {
+	if r.BaseDelay <= 0 || n < 1 {
 		return 0
 	}
 	d := r.BaseDelay
 	for i := 1; i < n; i++ {
 		if r.MaxDelay > 0 && d >= r.MaxDelay {
+			break
+		}
+		// A doubling that would pass the largest Duration is clamped there, so
+		// a huge attempt count with no MaxDelay cannot wrap the delay negative.
+		if d > math.MaxInt64/2 {
+			d = math.MaxInt64
 			break
 		}
 		d *= 2
@@ -522,6 +528,11 @@ type slotLease struct {
 	priority  limiter.Priority
 	release   func()
 	reacquire func(ctx context.Context, weight int64, priority limiter.Priority) (func(), error)
+	// onRelease runs when the slot goes back, onAcquire when it is taken again,
+	// so an observer of the hold (the watchdog) follows the capacity rather
+	// than the whole request, backoff included.
+	onRelease func()
+	onAcquire func()
 }
 
 func newSlotLease(weight int64, priority limiter.Priority, release func(), reacquire func(context.Context, int64, limiter.Priority) (func(), error)) *slotLease {
@@ -536,6 +547,9 @@ func (l *slotLease) releaseSlot() {
 	}
 	l.release()
 	l.release = nil
+	if l.onRelease != nil {
+		l.onRelease()
+	}
 }
 
 // acquireSlot takes the weighted slot again after a backoff, at the same
@@ -551,5 +565,8 @@ func (l *slotLease) acquireSlot(ctx context.Context) error {
 		return err
 	}
 	l.release = release
+	if l.onAcquire != nil {
+		l.onAcquire()
+	}
 	return nil
 }

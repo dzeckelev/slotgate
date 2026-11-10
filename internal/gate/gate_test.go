@@ -315,10 +315,6 @@ type recordingSlots struct {
 	releases []int64
 }
 
-func (r *recordingSlots) Acquire(ctx context.Context, weight int64) error {
-	return r.AcquireWith(ctx, weight, limiter.PriorityPrimary)
-}
-
 func (r *recordingSlots) AcquireWith(ctx context.Context, weight int64, _ limiter.Priority) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

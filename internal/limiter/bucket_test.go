@@ -391,10 +391,6 @@ type fakeSlots struct {
 	inUse int64
 }
 
-func (f *fakeSlots) Acquire(ctx context.Context, weight int64) error {
-	return f.AcquireWith(ctx, weight, PriorityPrimary)
-}
-
 func (f *fakeSlots) AcquireWith(ctx context.Context, weight int64, _ Priority) error {
 	if err := ctx.Err(); err != nil {
 		return err

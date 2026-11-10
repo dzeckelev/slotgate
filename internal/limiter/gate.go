@@ -18,7 +18,6 @@ type Gate struct {
 // weightedSlots is the slice of the weighted slot budget the gate needs. The
 // consumer declares it, so the pool package exports no interface.
 type weightedSlots interface {
-	Acquire(ctx context.Context, weight int64) error
 	AcquireWith(ctx context.Context, weight int64, priority Priority) error
 	Release(weight int64)
 }
