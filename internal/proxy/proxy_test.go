@@ -503,3 +503,33 @@ func TestBypassPathsAreNotSpecialCased(t *testing.T) {
 		t.Errorf("proxied /v1/models = %d %q, want the upstream body", resp.StatusCode, got)
 	}
 }
+
+// TestNilLoggerDiscardsFailures pins the documented default: a Config with no
+// Logger still reports a failed dial to the client as 502, without panicking on
+// a nil logger and without needing a log sink to exist.
+func TestNilLoggerDiscardsFailures(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	base, err := url.Parse("http://" + addr + "/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(New(Config{Upstream: base}))
+	t.Cleanup(srv.Close)
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("POST through a nil-Logger proxy = %v, want a 502", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status with a nil Logger = %d, want %d", resp.StatusCode, http.StatusBadGateway)
+	}
+}
