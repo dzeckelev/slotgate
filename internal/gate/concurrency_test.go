@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -29,20 +28,6 @@ const burstModel = "unlisted:dev"
 // chatBody is a minimal [OI] chat request naming model.
 func chatBody(model string) string {
 	return `{"model":"` + model + `","messages":[]}`
-}
-
-// waitCond waits for cond to hold, failing the test after d. It is only for
-// transitions a test cannot observe as a channel event: a front-talking request
-// is created by the transport, so its queueing is visible only in the budget.
-func waitCond(t *testing.T, d time.Duration, cond func() bool, what string) {
-	t.Helper()
-	deadline := time.Now().Add(d)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("%s did not happen within %v", what, d)
-		}
-		time.Sleep(time.Millisecond)
-	}
 }
 
 // burstGate is the real stack the binary runs in front of the provider double:
@@ -87,7 +72,9 @@ func newBurstGate(t *testing.T, u *upstreamtest.Upstream) *burstGate {
 		Resolve:  NewWeigher(table.Weight, nil).Resolve,
 		HoldWarn: -1,
 	})
-	return &burstGate{handler: h, pool: pool, front: httptest.NewServer(h)}
+	front := httptest.NewServer(h)
+	t.Cleanup(front.Close)
+	return &burstGate{handler: h, pool: pool, front: front}
 }
 
 // client returns a client that reaches the front server.
@@ -134,7 +121,6 @@ func TestHeavyBurstNeverReturns429(t *testing.T) {
 	b := newBurstGate(t, u)
 	client := b.client()
 
-	var wg sync.WaitGroup
 	results := make([]<-chan result, 0, heavyRequests)
 	for range heavyRequests {
 		results = append(results, b.post(client, burstModel))
@@ -152,7 +138,6 @@ func TestHeavyBurstNeverReturns429(t *testing.T) {
 			t.Error("POST /v1/chat/completions body is empty, want the streamed chunks")
 		}
 	}
-	wg.Wait()
 
 	stats := u.Stats()
 	if stats.Rejected != 0 {
@@ -259,10 +244,10 @@ func TestSlotsReportsTheBurst(t *testing.T) {
 	for range inFlight {
 		held = append(held, b.post(client, burstModel))
 	}
-	waitCond(t, 5*time.Second, func() bool { return b.pool.InUse() == b.pool.Capacity() },
+	waitWithin(t, 5*time.Second, func() bool { return b.pool.InUse() == b.pool.Capacity() },
 		"the local budget to saturate")
 	queued := b.post(client, burstModel)
-	waitCond(t, 5*time.Second, func() bool { return b.pool.Waiting() == 1 },
+	waitWithin(t, 5*time.Second, func() bool { return b.pool.Waiting() == 1 },
 		"the extra request to queue")
 
 	resp, err := client.Get(b.front.URL + "/slots")
@@ -296,7 +281,7 @@ func TestSlotsReportsTheBurst(t *testing.T) {
 	}
 	// The client sees the end of the body before the handler's deferred finish
 	// runs, so the drain is a condition to wait for, not an instant.
-	waitCond(t, 5*time.Second, func() bool {
+	waitWithin(t, 5*time.Second, func() bool {
 		return b.pool.InUse() == 0 && b.pool.Waiting() == 0
 	}, "the budget to drain after the burst")
 	// Every count is gone once the burst finished, so /slots does not keep a
@@ -341,7 +326,7 @@ func TestCancelledQueuedRequestFreesItsPlace(t *testing.T) {
 	for range b.pool.Capacity() / 2 {
 		held = append(held, b.post(client, burstModel))
 	}
-	waitCond(t, 5*time.Second, func() bool { return b.pool.InUse() == b.pool.Capacity() },
+	waitWithin(t, 5*time.Second, func() bool { return b.pool.InUse() == b.pool.Capacity() },
 		"the local budget to saturate")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -361,14 +346,14 @@ func TestCancelledQueuedRequestFreesItsPlace(t *testing.T) {
 		resp.Body.Close()
 		aborted <- nil
 	}()
-	waitCond(t, 5*time.Second, func() bool { return b.pool.Waiting() == 1 },
+	waitWithin(t, 5*time.Second, func() bool { return b.pool.Waiting() == 1 },
 		"the request to queue behind the full budget")
 
 	cancel()
 	if err := <-aborted; err == nil {
 		t.Error("cancelled queued request returned no error, want the cancellation")
 	}
-	waitCond(t, 5*time.Second, func() bool { return b.pool.Waiting() == 0 },
+	waitWithin(t, 5*time.Second, func() bool { return b.pool.Waiting() == 0 },
 		"the cancelled request to leave the queue")
 	if got := b.pool.InUse(); got != b.pool.Capacity() {
 		t.Errorf("local InUse after the cancellation = %d, want the held %d", got, b.pool.Capacity())
