@@ -212,27 +212,36 @@ const maxRetryBody = 64 << 10
 // A 429 is retried only when it is the capacity rejection. The provider
 // documents exactly one 429 shape, so a body that does not parse as that shape
 // is still retried; a body that names a different code is not, and the client
-// gets the provider's answer unchanged. A body cut at the held bound cannot be
-// decoded, but its prefix is scanned for the code, so an oversized non-capacity
-// 429 is recognised as one instead of being retried as unparseable.
+// gets the provider's answer unchanged.
+//
+// A truncated body is always retried. Its tail was dropped, so it can never be
+// replayed to the client, and the provider's Content-Length would advertise
+// bytes that are gone. Whether an oversized 429 is the client's answer is
+// decided earlier, by attemptWriter while nothing has been dropped yet.
 func retryBody(status int, body []byte, truncated bool) bool {
 	if status != http.StatusTooManyRequests {
 		return true
 	}
-	code, ok := parseProviderCode(body)
-	if truncated && (!ok || code == "") {
-		code, ok = scanCode(body)
+	if truncated {
+		return true
 	}
+	code, ok := parseProviderCode(body)
 	if !ok || code == "" {
 		return true
 	}
 	return code == concurrencyCode
 }
 
-// forwardable reports whether the held prefix of an oversized 429 already
-// proves the attempt is not the capacity rejection, so it must reach the client
-// rather than be retried. Only a 429 is ever forwarded this way: a 5xx has no
-// provider answer to preserve.
+// forwardable reports whether a 429's held prefix already proves the attempt is
+// not the capacity rejection, so it is the client's answer rather than something
+// to absorb. Only a 429 is ever forwarded this way: a 5xx has no provider answer
+// to preserve.
+//
+// It is only sound while the whole body is still available, which is why
+// attemptWriter asks it once, at the first overrun, on the prefix that write
+// leaves behind. Once bytes have been dropped the answer no longer describes the
+// body the client would receive, so the attempt can only be retried or answered
+// with slotgate's own error.
 func forwardable(status int, prefix []byte) bool {
 	if status != http.StatusTooManyRequests {
 		return false
@@ -322,25 +331,34 @@ func (w *attemptWriter) Write(p []byte) (int, error) {
 	// A swallowed retryable response: keep a bounded prefix for calibration
 	// and report the whole write as accepted, so the proxy finishes the
 	// attempt instead of treating it as a broken client.
-	if room := maxRetryBody - w.body.Len(); len(p) <= room {
+	room := maxRetryBody - w.body.Len()
+	if len(p) <= room {
 		w.body.Write(p)
 		return len(p), nil
 	}
-	// The body overruns the bound. When the held prefix already names a code
-	// the retry does not absorb, the attempt is the client's answer rather than
-	// something to retry: commit now and stream the prefix and the live tail in
-	// order, so the client gets the provider's status, framing and body intact.
-	if forwardable(w.code, w.body.Bytes()) {
-		w.commit(w.code)
-		_, _ = w.dst.Write(w.body.Bytes())
-		w.body.Reset()
-		return w.dst.Write(p)
+	// This is the first write past the bound, which is the only moment at which
+	// the whole body is still available: nothing has been dropped yet. Add the
+	// bytes this write would keep and decide once. A prefix that already names
+	// a code the retry does not absorb means the attempt is the client's answer,
+	// so the held prefix and the rest of this same write go out in order and the
+	// provider's framing stays exact. A later write cannot re-open the decision:
+	// the prefix is frozen and the dropped bytes are gone.
+	if !w.truncated {
+		if room > 0 {
+			w.body.Write(p[:room])
+		}
+		if forwardable(w.code, w.body.Bytes()) {
+			w.commit(w.code)
+			_, _ = w.dst.Write(w.body.Bytes())
+			w.body.Reset()
+			_, err := w.dst.Write(p[room:])
+			return len(p), err
+		}
 	}
+	// Bytes past the bound are dropped from here on, so the attempt can only be
+	// retried or answered with slotgate's own error body, never forwarded short
+	// against the provider's Content-Length.
 	w.truncated = true
-	room := maxRetryBody - w.body.Len()
-	if room > 0 {
-		w.body.Write(p[:min(len(p), room)])
-	}
 	return len(p), nil
 }
 

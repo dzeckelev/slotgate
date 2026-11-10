@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -420,6 +421,164 @@ func TestRetryAbsorbsOversizedCapacity429(t *testing.T) {
 	})
 }
 
+// oversized429Body returns a 429 body longer than the retry bound whose error
+// code ends exactly at body offset codeEnd, so a test can put the code's closing
+// quote at, or past, the bound.
+func oversized429Body(code string, codeEnd int) string {
+	head := `{"error":{"message":"`
+	mid := `","code":"` + code + `"`
+	pad := codeEnd - len(head) - len(mid)
+	if pad < 0 {
+		panic("oversized429Body: codeEnd is too small")
+	}
+	return head + strings.Repeat("x", pad) + mid + `,"type":"rate_limit_exceeded"}}`
+}
+
+// chunkedBody reads out pre-cut chunks in order, so a test can place a write
+// boundary exactly where TCP chunking can: the proxy copies whatever each Read
+// returns.
+type chunkedBody struct {
+	chunks [][]byte
+}
+
+func (b *chunkedBody) Read(p []byte) (int, error) {
+	if len(b.chunks) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.chunks[0])
+	b.chunks[0] = b.chunks[0][n:]
+	if len(b.chunks[0]) == 0 {
+		b.chunks = b.chunks[1:]
+	}
+	return n, nil
+}
+
+func (b *chunkedBody) Close() error { return nil }
+
+// TestAttemptWriterForwardsOversized429Whole pins the one shot attemptWriter
+// gets at forwarding an oversized 429: the code is looked for in the prefix that
+// the first overrun write leaves behind, and when it is there the held prefix and
+// the rest of that same write go out in order. A chunk that straddles the bound
+// must not produce a short body under the provider's Content-Length.
+func TestAttemptWriterForwardsOversized429Whole(t *testing.T) {
+	// The code's closing quote is the last byte of the held prefix: it arrives
+	// only with the retained part of the overrun write below.
+	body := oversized429Body("tokens_per_minute_exceeded", maxRetryBody)
+
+	rec := httptest.NewRecorder()
+	aw := newAttemptWriter(rec)
+	aw.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	aw.WriteHeader(http.StatusTooManyRequests)
+
+	// First write stops 5 bytes short of the bound, so the second write keeps 5
+	// bytes and drops the rest: exactly the straddling chunk TCP can produce.
+	cut := maxRetryBody - 5
+	if _, err := aw.Write([]byte(body[:cut])); err != nil {
+		t.Fatalf("first Write: %v", err)
+	}
+	if _, err := aw.Write([]byte(body[cut:])); err != nil {
+		t.Fatalf("second Write: %v", err)
+	}
+
+	if aw.retryable() || !aw.committed {
+		t.Fatalf("committed = %v, retryable = %v; want the oversized 429 forwarded whole", aw.committed, aw.retryable())
+	}
+	if got := rec.Body.String(); got != body {
+		t.Errorf("client body length = %d, want the provider's %d bytes whole", len(got), len(body))
+	}
+	if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(body)) {
+		t.Errorf("client Content-Length = %q, want the provider's %d", got, len(body))
+	}
+}
+
+// TestAttemptWriterNeverForwardsAfterDropping pins the other half: when the
+// code's value runs past the bound, bytes are already gone, so the attempt is
+// only ever retried or answered with slotgate's own error. It must not commit
+// and replay the prefix short, and a later write must not re-open the decision.
+func TestAttemptWriterNeverForwardsAfterDropping(t *testing.T) {
+	// The code's closing quote sits 10 bytes past the bound, so those bytes are
+	// dropped and the held prefix can never name a whole code.
+	body := oversized429Body("tokens_per_minute_exceeded", maxRetryBody+10)
+
+	rec := httptest.NewRecorder()
+	aw := newAttemptWriter(rec)
+	aw.WriteHeader(http.StatusTooManyRequests)
+
+	cut := maxRetryBody - 5
+	if _, err := aw.Write([]byte(body[:cut])); err != nil {
+		t.Fatalf("first Write: %v", err)
+	}
+	if _, err := aw.Write([]byte(body[cut:])); err != nil {
+		t.Fatalf("second Write: %v", err)
+	}
+	if _, err := aw.Write([]byte("trailing tail")); err != nil {
+		t.Fatalf("third Write: %v", err)
+	}
+
+	if aw.committed {
+		t.Error("the attempt committed after bytes were dropped, want it retryable")
+	}
+	if !aw.truncated {
+		t.Error("truncated = false, want the dropped tail reported")
+	}
+	if !aw.retryable() {
+		t.Error("a truncated 429 reports not retryable, want it retried rather than replayed short")
+	}
+	if got := rec.Body.String(); got != "" {
+		t.Errorf("client body = %q, want nothing: a dropped tail must never be forwarded", got)
+	}
+}
+
+// TestRetryForwardsOversized429AcrossChunks is the reviewer's scenario end to
+// end: the provider's 429 body is longer than the retry bound and its code's
+// closing quote arrives only with the retained part of the first overrun chunk.
+// The client must get the provider's body whole under its Content-Length, not a
+// body shortened at the bound.
+func TestRetryForwardsOversized429AcrossChunks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		body := oversized429Body("tokens_per_minute_exceeded", maxRetryBody)
+		cut := maxRetryBody - 5
+		var calls atomic.Int64
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header: http.Header{
+					"Content-Type":   []string{"application/json"},
+					"Content-Length": []string{strconv.Itoa(len(body))},
+				},
+				Body:          &chunkedBody{chunks: [][]byte{[]byte(body[:cut]), []byte(body[cut:])}},
+				ContentLength: int64(len(body)),
+				Request:       r,
+			}, nil
+		})
+		base, err := url.Parse("http://upstream.invalid")
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 2, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("client status = %d, want %d: an oversized non-capacity 429 is forwarded", rec.Code, http.StatusTooManyRequests)
+		}
+		if got := len(rec.Body.String()); got != len(body) {
+			t.Errorf("client body length = %d, want the provider's %d bytes: a chunk boundary at the retry bound must not shorten it", got, len(body))
+		}
+		if got := rec.Body.String(); got != body {
+			t.Errorf("client body differs from the provider body")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Errorf("upstream attempts = %d, want 1: the 429 is the client's answer", got)
+		}
+	})
+}
+
 // TestScanCode pins the tolerant read of a JSON prefix that ends mid-object: it
 // finds the code when the prefix carries it whole, and reports none when the cut
 // falls inside the value.
@@ -460,9 +619,11 @@ func TestRetryBodyScope(t *testing.T) {
 		{name: "concurrency rejection", status: http.StatusTooManyRequests, body: `{"error":{"code":"concurrency_limit_exceeded","limit":5,"slots_requested":2,"slots_in_use":5}}`, want: true},
 		{name: "other rate limit", status: http.StatusTooManyRequests, body: `{"error":{"code":"spend_limit_exceeded","limit":1,"slots_requested":1,"slots_in_use":1}}`, want: false},
 		{name: "unparseable body", status: http.StatusTooManyRequests, body: "429 too many requests", want: true},
-		// A body cut at the held bound cannot be decoded, but its prefix names
-		// the code, so an oversized non-capacity 429 is not absorbed.
-		{name: "truncated body naming another code", status: http.StatusTooManyRequests, body: `{"error":{"code":"spend_limit_exceeded"}}`, truncated: true, want: false},
+		// A truncated body is never forwarded: its tail was dropped, so the
+		// provider's framing could not describe it. An oversized 429 that does
+		// name another code is turned away earlier, by attemptWriter, while the
+		// whole body is still available.
+		{name: "truncated body naming another code", status: http.StatusTooManyRequests, body: `{"error":{"code":"spend_limit_exceeded"}}`, truncated: true, want: true},
 		{name: "truncated body naming the concurrency code", status: http.StatusTooManyRequests, body: `{"error":{"code":"concurrency_limit_exceeded","message":"too`, truncated: true, want: true},
 		{name: "truncated body with no code", status: http.StatusTooManyRequests, body: `{"error":{"message":"too many requests, slo`, truncated: true, want: true},
 		{name: "truncated body cut inside the code", status: http.StatusTooManyRequests, body: `{"error":{"code":"spend_lim`, truncated: true, want: true},
