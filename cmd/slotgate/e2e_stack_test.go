@@ -224,9 +224,25 @@ func chatBody(model string) string {
 // receives its result once the whole body has been read. Assertions happen at
 // the receive, because t.Fatal is only valid on the test goroutine.
 func (s *stack) post(client *http.Client, model string) <-chan result {
+	return s.postContext(context.Background(), client, model)
+}
+
+// postContext is post with the client's context made explicit, so a test whose
+// request is meant to stay queued can cancel it on the way out. That matters
+// inside a synctest bubble: t.Fatalf ends the bubble's root goroutine, and a
+// request goroutine still blocked on the queue would turn the failure into a
+// deadlock panic instead of a clean red test.
+func (s *stack) postContext(ctx context.Context, client *http.Client, model string) <-chan result {
 	done := make(chan result, 1)
 	go func() {
-		resp, err := client.Post(s.front.URL+"/v1/chat/completions", "application/json", strings.NewReader(chatBody(model)))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.front.URL+"/v1/chat/completions",
+			strings.NewReader(chatBody(model)))
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
 		if err != nil {
 			done <- result{err: err}
 			return

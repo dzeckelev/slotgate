@@ -484,7 +484,24 @@ func TestQueuedRequestSucceedsAfterTenMinutes(t *testing.T) {
 		if err := s.pool.AcquireWith(context.Background(), s.pool.Capacity(), limiter.PriorityPrimary); err != nil {
 			t.Fatalf("AcquireWith(%d) = %v, want the whole budget held", s.pool.Capacity(), err)
 		}
-		done := s.post(s.client, heavyModel)
+		// Every exit path must give the capacity back and cancel the queued
+		// request, including a t.Fatalf: synctest.Test waits for every goroutine in
+		// the bubble to exit, so an abort that left the budget held and the request
+		// waiting would surface as a deadlock panic rather than a failing test. The
+		// guard keeps the deferred release from double-releasing the happy path.
+		requestCtx, cancelRequest := context.WithCancel(context.Background())
+		defer cancelRequest()
+		released := false
+		release := func() {
+			if released {
+				return
+			}
+			released = true
+			s.pool.Release(s.pool.Capacity())
+		}
+		defer release()
+
+		done := s.postContext(requestCtx, s.client, heavyModel)
 		synctest.Wait()
 		if got := s.pool.Waiting(); got != 1 {
 			t.Fatalf("local queue depth = %d, want the request waiting for capacity; observed %s", got, s.observed(t))
@@ -511,7 +528,7 @@ func TestQueuedRequestSucceedsAfterTenMinutes(t *testing.T) {
 		}
 
 		// Capacity frees, and the overdue request is admitted and served.
-		s.pool.Release(s.pool.Capacity())
+		release()
 		r := <-done
 		if r.err != nil || r.status != http.StatusOK {
 			t.Fatalf("the request that waited %v = %v (status %d), want a streamed 200; observed %s",
