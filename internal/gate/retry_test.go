@@ -297,6 +297,76 @@ func TestRetryForwardsClientErrors(t *testing.T) {
 	}
 }
 
+// TestRetryForwardsOtherRateLimits pins the scope of the internal retry
+// (RESEARCH.md section 5.5): only the concurrency rejection is absorbed. A 429
+// the provider coded differently, such as a token rate limit, is forwarded once
+// and unchanged.
+func TestRetryForwardsOtherRateLimits(t *testing.T) {
+	const otherCode = `{"error":{"message":"token limit","type":"rate_limit_exceeded","code":"tokens_per_minute_exceeded"}}`
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "other code", body: otherCode},
+		{name: "other code with slot numbers", body: `{"error":{"code":"spend_limit_exceeded","limit":5,"slots_requested":2,"slots_in_use":5}}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				u := upstreamtest.New(t, upstreamtest.Options{
+					Limit:  5,
+					Chunks: 1,
+					Faults: []upstreamtest.Fault{{Status: http.StatusTooManyRequests, Body: tc.body}},
+				})
+				base, err := url.Parse(u.URL())
+				if err != nil {
+					t.Fatalf("parse upstream URL: %v", err)
+				}
+				h := New(Options{
+					Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+					Logger: slog.New(slog.DiscardHandler),
+					Retry:  Retry{Attempts: 3, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+				})
+
+				rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+				if rec.Code != http.StatusTooManyRequests {
+					t.Fatalf("client status = %d, want %d", rec.Code, http.StatusTooManyRequests)
+				}
+				if got := rec.Body.String(); got != tc.body {
+					t.Errorf("client body = %q, want the provider body verbatim %q", got, tc.body)
+				}
+				if n := len(u.Events()); n != 1 {
+					t.Errorf("upstream attempts = %d, want 1: only the capacity rejection is retried", n)
+				}
+			})
+		})
+	}
+}
+
+// TestRetryBodyScope pins which 429 bodies the retry absorbs.
+func TestRetryBodyScope(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{name: "concurrency rejection", status: http.StatusTooManyRequests, body: `{"error":{"code":"concurrency_limit_exceeded","limit":5,"slots_requested":2,"slots_in_use":5}}`, want: true},
+		{name: "other rate limit", status: http.StatusTooManyRequests, body: `{"error":{"code":"spend_limit_exceeded","limit":1,"slots_requested":1,"slots_in_use":1}}`, want: false},
+		{name: "unparseable body", status: http.StatusTooManyRequests, body: "429 too many requests", want: true},
+		{name: "body without code", status: http.StatusTooManyRequests, body: `{"error":{"limit":5,"slots_requested":2,"slots_in_use":5}}`, want: true},
+		{name: "server error is always retried", status: http.StatusServiceUnavailable, body: "down", want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := retryBody(tc.status, []byte(tc.body), false); got != tc.want {
+				t.Errorf("retryBody(%d, %q) = %v, want %v", tc.status, tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
 // failingBody yields one chunk of bytes and then fails, which is what a provider
 // whose stream dies mid-response looks like to the proxy.
 type failingBody struct{ done bool }

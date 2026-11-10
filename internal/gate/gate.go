@@ -244,6 +244,10 @@ func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease, atte
 		*attempts++
 		h.proxy.ServeHTTP(aw, r)
 		if !aw.retryable() {
+			// Either the attempt was committed as it streamed, or it is a 429
+			// for a reason other than the capacity rejection: forward the
+			// provider's answer unchanged instead of absorbing it.
+			aw.forward()
 			return
 		}
 

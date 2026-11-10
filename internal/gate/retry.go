@@ -21,6 +21,13 @@ import (
 // Retry configures internal retries of provider failures (RESEARCH.md section
 // 5.5). The zero value performs no retry, which is what a handler built without
 // Options.Retry does.
+//
+// The retry covers the transport failures 500/502/503/504 and a 429 that the
+// provider coded concurrency_limit_exceeded, which is the capacity rejection
+// slotgate can absorb (RESEARCH.md sections 2.2 and 5.5). A 429 carrying any
+// other code, such as a token or spend rate limit, is a client-visible error:
+// it is forwarded as-is rather than retried, because backing off would delay the
+// real answer and count against a budget slotgate does not control.
 type Retry struct {
 	// Attempts is the total number of upstream attempts, including the first.
 	// A value below 1 means one attempt.
@@ -88,9 +95,16 @@ func (r Retry) jitter() float64 {
 	return rand.Float64()
 }
 
+// concurrencyCode is the provider's code for the capacity rejection slotgate
+// absorbs (RESEARCH.md section 2.2).
+const concurrencyCode = "concurrency_limit_exceeded"
+
 // retryStatus reports whether a response status is a provider failure that
 // slotgate retries internally (RESEARCH.md section 5.5). 400/402/403/404 are not
 // retried: they describe the request, not transient capacity.
+//
+// A 429 is a candidate here; whether this particular one is retried is decided
+// by retryBody, which reads the provider's code.
 func retryStatus(status int) bool {
 	switch status {
 	case http.StatusTooManyRequests,
@@ -148,14 +162,39 @@ func wait(ctx context.Context, d time.Duration) error {
 // misconfigured upstream from making a retry retain an unbounded response.
 const maxRetryBody = 64 << 10
 
-// attemptWriter writes one upstream attempt to the client, except a retryable
-// failure: that response is swallowed so the retry loop can try again without
-// the client ever seeing it. It owns its header map, so the swallowed attempt's
-// headers cannot leak into the response that commits.
+// retryBody reports whether a candidate retryable attempt is really one, given
+// the bounded body it wrote (RESEARCH.md sections 2.2 and 5.5).
 //
-// Once any byte of an attempt has reached the client the attempt is committed
-// and retryable reports false. A failure after that point cannot be retried
-// because the client already has part of a response (RESEARCH.md section 5.5).
+// A 429 is retried only when it is the capacity rejection. The provider
+// documents exactly one 429 shape, so a body that does not parse as that shape
+// is still retried; a body that parses and names a different code is not, and
+// the client gets the provider's answer unchanged.
+func retryBody(status int, body []byte, truncated bool) bool {
+	if status != http.StatusTooManyRequests {
+		return true
+	}
+	if truncated {
+		// A body larger than the bound is not the documented rejection shape.
+		return false
+	}
+	code, ok := parseProviderCode(body)
+	if !ok || code == "" {
+		return true
+	}
+	return code == concurrencyCode
+}
+
+// attemptWriter writes one upstream attempt to the client. It owns its header
+// map, so a held attempt's headers cannot leak into the response that commits.
+//
+// A retryable status is held rather than written: the loop decides whether the
+// attempt is retried, answered as one of slotgate's own errors, or replayed to
+// the client by forward, which is how a 429 the retry does not absorb reaches
+// the client with the provider's status and body.
+//
+// Once any byte of an attempt has reached the client the attempt is committed,
+// and a failure after that point cannot be retried because the client already
+// has part of a response (RESEARCH.md section 5.5).
 type attemptWriter struct {
 	dst    http.ResponseWriter
 	header http.Header
@@ -164,9 +203,12 @@ type attemptWriter struct {
 	wroteHeader bool
 	committed   bool
 
-	// body is a bounded prefix of a swallowed response, kept only so a 429
-	// body can be parsed for calibration.
+	// body is a bounded prefix of a swallowed response, kept so a 429 body can
+	// be parsed for calibration and for the decision to retry the attempt.
 	body bytes.Buffer
+	// truncated reports that more body arrived than maxRetryBody held, so a
+	// body cut mid-object cannot be trusted to parse.
+	truncated bool
 }
 
 func newAttemptWriter(dst http.ResponseWriter) *attemptWriter {
@@ -191,7 +233,20 @@ func (w *attemptWriter) WriteHeader(status int) {
 	w.wroteHeader = true
 	w.code = status
 	if retryStatus(status) {
-		// Swallow the failure; the retry loop decides what happens next.
+		// Hold the failure: nothing reaches the client yet, and the loop
+		// decides whether this attempt is retried, answered as slotgate's own
+		// error, or replayed by forward. The body below is collected for that
+		// decision.
+		return
+	}
+	// Everything else, the client errors 400/402/403/404 included, is
+	// forwarded as the proxy wrote it.
+	w.commit(status)
+}
+
+// commit writes the attempt's status and headers to the client exactly once.
+func (w *attemptWriter) commit(status int) {
+	if w.committed {
 		return
 	}
 	w.committed = true
@@ -210,8 +265,18 @@ func (w *attemptWriter) Write(p []byte) (int, error) {
 		// finishes the attempt instead of treating it as a broken client.
 		if n := maxRetryBody - w.body.Len(); n > 0 {
 			w.body.Write(p[:min(len(p), n)])
+			if len(p) > n {
+				w.truncated = true
+			}
+		} else {
+			w.truncated = true
 		}
 		return len(p), nil
+	}
+	if !w.committed {
+		// A held attempt whose body the loop did not swallow: this is the
+		// first body byte, so commit it before writing through.
+		w.commit(w.code)
 	}
 	return w.dst.Write(p)
 }
@@ -230,9 +295,24 @@ func (w *attemptWriter) FlushError() error {
 func (w *attemptWriter) Unwrap() http.ResponseWriter { return w.dst }
 
 // retryable reports whether the attempt was a swallowed retryable failure, so
-// nothing reached the client and the request can be tried again.
+// nothing reached the client and the request can be tried again. A 429 for any
+// other reason than the capacity rejection is not retryable, and is replayed to
+// the client as the provider wrote it.
 func (w *attemptWriter) retryable() bool {
-	return w.wroteHeader && !w.committed && retryStatus(w.code)
+	return w.wroteHeader && !w.committed && retryStatus(w.code) && retryBody(w.code, w.body.Bytes(), w.truncated)
+}
+
+// forward replays a held attempt to the client. It is how a 429 that is not the
+// capacity rejection reaches the client: the attempt was held back while the
+// retry loop decided, and this writes it out exactly as the provider did, with
+// the body bytes kept from the held writes. It is a no-op for an attempt that
+// already committed.
+func (w *attemptWriter) forward() {
+	if w.committed || !w.wroteHeader || !retryStatus(w.code) {
+		return
+	}
+	w.commit(w.code)
+	_, _ = w.dst.Write(w.body.Bytes())
 }
 
 // commitHeader replaces dst with a copy of src. The proxy copies into its own
@@ -288,6 +368,25 @@ type providerReport struct {
 	SlotsRequested float64 `json:"slots_requested"`
 	SlotsInUse     float64 `json:"slots_in_use"`
 	Code           string  `json:"code"`
+}
+
+// parseProviderCode reads the provider's error code from a 429 body. It is
+// separate from the calibration parse because the code is present on every
+// rejection, while the slot numbers are only present on a capacity rejection: a
+// 429 for another reason must still be recognised as one.
+func parseProviderCode(body []byte) (string, bool) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return "", false
+	}
+	var envelope struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return "", false
+	}
+	return envelope.Error.Code, true
 }
 
 // parseProviderReport reads the error object of a 429 body. It reports false

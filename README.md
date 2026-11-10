@@ -49,6 +49,13 @@ slot is given back for the whole backoff and taken again afterwards, so a reques
 waiting to retry does not idle capacity; a retry does not spend a second request-start
 token.
 
+A 429 is retried only when it is the provider's capacity rejection, carrying
+`code: "concurrency_limit_exceeded"`. A 429 for another reason, such as a token or
+spend rate limit, is not a capacity signal slotgate can absorb: it is forwarded to the
+client unchanged, with one upstream attempt. A 429 body that does not parse, or that
+carries no `code`, is still retried, because the provider documents exactly one 429
+shape.
+
 `400`, `402`, `403` and `404` are forwarded unchanged and never retried. Once any
 response byte has reached the client the attempt is committed, so a failure after that
 point is not retried. A retryable response that is absorbed never reaches the client;
