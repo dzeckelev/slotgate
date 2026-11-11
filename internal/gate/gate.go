@@ -282,7 +282,11 @@ func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease, atte
 		replay.rewind(r)
 		aw := newAttemptWriter(rec)
 		*attempts++
-		h.proxy.ServeHTTP(aw, r)
+		h.attempt(aw, r)
+		// A 200 SSE attempt that never produced a complete event is a stream
+		// with nothing in it, which is the same garbage as an invalid first
+		// event: no byte reached the client, so it is retried the same way.
+		aw.abortGate()
 		if !aw.retryable() {
 			// Either the attempt was committed as it streamed, or it is a 429
 			// for a reason other than the capacity rejection: forward the
@@ -294,6 +298,9 @@ func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease, atte
 		failure := aw.code
 		lease.releaseSlot()
 		h.calibrate(failure, aw.body.Bytes())
+		if aw.gateFailed {
+			h.absorbStream(r, attempt)
+		}
 		// next is the wait this retry would make, and the wait the client is
 		// told to use if this attempt is the last one: OpenCode's own retry then
 		// follows the provider's cadence instead of hitting the outage again
@@ -343,8 +350,45 @@ func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease, atte
 			h.writeFailure(rec, aw, attempt, "slotgate_retry_budget_exhausted", 0)
 			return
 		}
-		h.logger.Info("retrying upstream failure", "method", r.Method, "path", r.URL.Path,
+		message := "retrying upstream failure"
+		if aw.gateFailed {
+			message = "retrying invalid stream"
+		}
+		h.logger.Info(message, "method", r.Method, "path", r.URL.Path,
 			"status", failure, slog.Int("attempt", attempt), slog.Int("attempts", maxAttempts))
+	}
+}
+
+// attempt runs one upstream attempt and turns the reverse proxy's deliberate
+// abort panic into a gate failure while a 200 SSE attempt is still held. A
+// stream that dies before its first event sent the client nothing, so it is as
+// retryable as an invalid first event; every other panic, and every abort after
+// the attempt committed, propagates exactly as before.
+func (h *Handler) attempt(aw *attemptWriter, r *http.Request) {
+	defer func() {
+		p := recover()
+		if p == nil {
+			return
+		}
+		if p == http.ErrAbortHandler && aw.gate {
+			aw.abortGate()
+			return
+		}
+		panic(p)
+	}()
+	h.proxy.ServeHTTP(aw, r)
+}
+
+// absorbStream records a 200 SSE attempt the gate rejected before any byte
+// reached the client, and logs why the retry was made.
+func (h *Handler) absorbStream(r *http.Request, attempt int) {
+	h.logger.Warn("absorbed invalid stream", "method", r.Method, "path", r.URL.Path,
+		slog.Int("attempt", attempt))
+	if h.calibration == nil {
+		return
+	}
+	if obs, ok := h.calibration.(observer); ok {
+		obs.observeStream()
 	}
 }
 
@@ -412,7 +456,14 @@ func (h *Handler) writeFailure(rec *recorder, aw *attemptWriter, attempts int, k
 	if retryAfter > 0 {
 		header.Set("Retry-After", retryAfterHeader(retryAfter))
 	}
-	rec.WriteHeader(aw.code)
+	status := aw.code
+	if aw.gateFailed {
+		// A stream slotgate never committed is not the client's answer: a 200
+		// would make the client parse slotgate's JSON error as an SSE stream
+		// and fail again, which is the very symptom this gate exists to stop.
+		status = http.StatusBadGateway
+	}
+	rec.WriteHeader(status)
 	if _, err := rec.Write(body); err != nil {
 		// The client is gone; the failed write needs no further handling.
 		return
@@ -594,6 +645,7 @@ func (h *Handler) slots() Slots {
 	if h.calibration != nil {
 		s.ProviderSlotsInUse = h.calibration.ProviderSlotsInUse()
 		s.Absorbed429 = h.calibration.Absorbed429()
+		s.AbsorbedStreams = h.calibration.AbsorbedStreams()
 	}
 	return s
 }
@@ -625,4 +677,7 @@ type Slots struct {
 	ProviderSlotsInUse int64 `json:"provider_slots_in_use"`
 	// Absorbed429 is the number of provider 429s retried internally.
 	Absorbed429 int64 `json:"absorbed_429s"`
+	// AbsorbedStreams is the number of 200 SSE streams retried internally
+	// because their first event was invalid or missing (issue #38).
+	AbsorbedStreams int64 `json:"absorbed_stream_errors"`
 }

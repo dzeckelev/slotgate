@@ -585,6 +585,44 @@ func TestInjected429NeverReachesTheClient(t *testing.T) {
 	})
 }
 
+// TestInvalidFirstEventNeverReachesTheClient is the acceptance case of issue #38
+// end to end: the provider answers 200 and leads the SSE stream with an error
+// object, slotgate absorbs it, and the client receives one clean stream with the
+// attempt count and the absorbed-stream counter recording what happened.
+func TestInvalidFirstEventNeverReachesTheClient(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStack(t, spec{
+			Double: upstreamtest.Options{
+				Limit:   slotCapacity,
+				Weights: map[string]float64{heavyModel: heavyWeight},
+				Chunks:  2,
+				Faults: []upstreamtest.Fault{{
+					FirstEvent: "data: {\"error\":{\"message\":\"upstream failed\",\"type\":\"error\"}}\n\n",
+				}},
+			},
+			Retry: &config.Retry{Attempts: 3, BaseDelayMS: 1, MaxDelayMS: 1000},
+		})
+
+		r := <-s.post(s.client, heavyModel)
+		if r.err != nil || r.status != http.StatusOK {
+			t.Fatalf("request after an error-first stream = %v (status %d), want a streamed 200: the client must never see the garbage stream; observed %s",
+				r.err, r.status, s.observed(t))
+		}
+		if got := string(r.body); !strings.Contains(got, upstreamtest.SSEPayload(0)) {
+			t.Errorf("client body = %q, want the streamed payload %q", got, upstreamtest.SSEPayload(0))
+		}
+		if got := string(r.body); strings.Contains(got, "upstream failed") {
+			t.Errorf("client body = %q, want the absorbed error event nowhere in it", got)
+		}
+		if got, want := s.attempts(), []int{2}; !slices.Equal(got, want) {
+			t.Errorf("logged attempts = %v, want %v (one absorbed invalid stream then the answer); observed %s", got, want, s.observed(t))
+		}
+		if got := s.slots(t).AbsorbedStreams; got != 1 {
+			t.Errorf("GET /slots absorbed_stream_errors = %d, want 1; observed %s", got, s.observed(t))
+		}
+	})
+}
+
 // TestRetryAfterIsRespected is RESEARCH.md section 9 criterion 8, second half: the
 // internal retry honours the provider's Retry-After instead of its own backoff.
 // The header asks for 2 s while the configured backoff is 1 ms, so the wait the

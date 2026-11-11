@@ -363,10 +363,12 @@ func (f fakeBudget) OldestWait() time.Duration { return f.oldest }
 type fakeCalibration struct {
 	slotsInUse int64
 	absorbed   int64
+	streams    int64
 }
 
 func (f fakeCalibration) ProviderSlotsInUse() int64 { return f.slotsInUse }
 func (f fakeCalibration) Absorbed429() int64        { return f.absorbed }
+func (f fakeCalibration) AbsorbedStreams() int64    { return f.streams }
 
 // TestSlotsReportIsNotAdmitted covers the /slots surface: it answers with the
 // full report and is never admitted, so it works while the budget is full.
@@ -435,7 +437,7 @@ func TestSlotsPayloadShape(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
 		t.Fatalf("GET /slots body %q is not a JSON object: %v", rec.Body.String(), err)
 	}
-	for _, key := range []string{"capacity", "in_use", "queued", "oldest_wait_ms", "models", "provider_slots_in_use", "absorbed_429s"} {
+	for _, key := range []string{"capacity", "in_use", "queued", "oldest_wait_ms", "models", "provider_slots_in_use", "absorbed_429s", "absorbed_stream_errors"} {
 		if _, ok := raw[key]; !ok {
 			t.Errorf("GET /slots keys = %v, want %q present", keysOf(raw), key)
 		}
@@ -700,7 +702,7 @@ func lastLine(t *testing.T, out string) string {
 func sameSlots(got, want Slots) bool {
 	if got.Capacity != want.Capacity || got.InUse != want.InUse || got.Queued != want.Queued ||
 		got.OldestWaitMS != want.OldestWaitMS || got.ProviderSlotsInUse != want.ProviderSlotsInUse ||
-		got.Absorbed429 != want.Absorbed429 {
+		got.Absorbed429 != want.Absorbed429 || got.AbsorbedStreams != want.AbsorbedStreams {
 		return false
 	}
 	if len(got.Models) != len(want.Models) {
