@@ -42,17 +42,56 @@ internally. `/healthz` and `/slots` are never admitted.
 ### Retries
 
 `429`, `500`, `502`, `503` and `504` from the upstream are retried internally, up to
-`retry.attempts` total attempts (default 3) with exponential backoff from
-`retry.base_delay_ms` (default 800) capped at `retry.max_delay_ms` (default 15000) and
+`retry.attempts` total attempts (default 10) with exponential backoff from
+`retry.base_delay_ms` (default 800) capped at `retry.max_delay_ms` (default 30000) and
 jitter, or the wait a `Retry-After` header asks for when that is longer. The weighted
 slot is given back for the whole backoff and taken again afterwards, so a request
 waiting to retry does not idle capacity; a retry does not spend a second request-start
 token.
 
-`Retry-After` can only lengthen a wait, never shorten the backoff, and an honoured
-value is clamped to `max(retry.max_delay_ms, 10 minutes)`: an upstream that answers
-`Retry-After: 86400` costs ten minutes of patience, not a day, and the clamp is logged
-at `WARN`. Raising `retry.max_delay_ms` above ten minutes raises the ceiling with it.
+`Retry-After` is a floor, never a delay of its own: it can only lengthen a wait, never
+shorten the backoff. An honoured value is clamped to `max(retry.max_delay_ms, 10
+minutes)`: an upstream that answers `Retry-After: 86400` costs ten minutes of
+patience, not a day, and the clamp is logged at `WARN`. Raising `retry.max_delay_ms`
+above ten minutes raises the ceiling with it. The honoured wait is then spread upward
+by up to half, so a burst of requests the provider rejected together does not retry in
+lockstep. Backoff waits are spread downward into the second half of their delay by the
+same jitter source.
+
+#### The absorb window
+
+The retry exists so a transient provider failure never reaches OpenCode: a paused
+session needs manual input to continue, so slotgate absorbs 429 capacity rejections,
+5xx bursts and brief outages for as long as it can. The window is bounded twice, and
+the second bound is the one that matters:
+
+- `retry.attempts` bounds the number of upstream attempts (at most `10`);
+- `retry.max_total_ms` bounds the whole window, measured from the first upstream
+  attempt, including the attempts themselves. A retry whose wait would not fit the
+  remaining budget is not made, so the request answers within the budget plus one
+  upstream attempt.
+
+With the defaults the jittered backoff chain sums to between 70.2 s and 140.4 s
+(400 ms + 800 ms + 1.6 s + 3.2 s + 6.4 s + 12.8 s + 15 s + 15 s + 15 s at the
+half-jitter floor, the uncapped delays up to the 30 s cap at the ceiling), and
+`retry.max_total_ms: 300000` caps the whole window at five minutes however the other
+fields are set. The total time a client waits is that window **plus** its queue wait,
+so keep the sum below OpenCode's `headerTimeout` (900 s in the configuration below):
+five minutes of absorb leaves ten minutes of queue wait.
+
+Two configurations cover the documented cases:
+
+| key             | default  | outage   | effect                                        |
+| --------------- | -------- | -------- | --------------------------------------------- |
+| `attempts`      | `10`     | `10`     | upstream attempts, capped at 10               |
+| `base_delay_ms` | `800`    | `800`    | first backoff                                 |
+| `max_delay_ms`  | `30000`  | `60000`  | backoff cap, and the `Retry-After` ceiling's floor |
+| `max_total_ms`  | `300000` | `600000` | hard ceiling on the whole absorb window       |
+
+The outage row trades a longer window for a longer `headerTimeout`: 600 s of absorb
+plus a queue wait needs `headerTimeout` above 900 s, for example `1800000`. It is for a
+provider that is failing for minutes at a time; the defaults already cover bursts
+lasting tens of seconds.
 
 The request body is held for the life of a retried request so every attempt sends the
 same bytes. That hold is bounded by the 32 MiB peek scale: a body over the bound is not
@@ -73,12 +112,26 @@ prefix and live tail — rather than retried.
 `400`, `402`, `403` and `404` are forwarded unchanged and never retried. Once any
 response byte has reached the client the attempt is committed, so a failure after that
 point is not retried. A retryable response that is absorbed never reaches the client;
-when every attempt fails, the client receives one response with the last provider
-status and a slotgate JSON error naming the attempt count:
+when no further attempt can be made — the attempts ran out, the absorb budget was
+spent, or the next wait would not fit it — the client receives one response with the
+last provider status, a slotgate JSON error naming the attempt count, and a
+`Retry-After` header with the wait that would have preceded the next attempt:
 
 ```json
-{"error":{"type":"slotgate_retries_exhausted","attempts":3,"code":"concurrency_limit_exceeded","limit":5,"slots_requested":2,"slots_in_use":5}}
+{"error":{"type":"slotgate_retries_exhausted","attempts":10,"code":"concurrency_limit_exceeded","limit":5,"slots_requested":2,"slots_in_use":5}}
 ```
+
+```http
+HTTP/1.1 429
+Content-Type: application/json
+Retry-After: 26
+```
+
+The error type is `slotgate_retries_exhausted` when the attempt count ran out and
+`slotgate_retry_budget_exhausted` when the absorb window did; both mean "slotgate
+retried as long as it could". The `Retry-After` hint exists so OpenCode's own retry
+chain waits the provider-driven interval instead of retrying into the same outage
+immediately, which is what made an exhausted provider failure pause a session.
 
 `attempts` counts attempts, not wire requests. Each attempt rewinds the buffered body
 and sets `r.GetBody`, which lets `http.Transport` transparently re-send a request whose
@@ -283,6 +336,12 @@ which defeats the queue. 900000 ms (15 minutes) matches the default
 `hold_warn_ms`; also raise `chunkTimeout`, which aborts a stream that stays quiet
 between chunks.
 
+900 s is also what covers the internal retries: the client's patience has to outlast
+the queue wait **plus** the absorb window ([The absorb window](#the-absorb-window)),
+and the default window is at most five minutes, which leaves ten minutes of queue wait.
+If `retry.max_total_ms` is raised for a longer outage, raise `headerTimeout` above the
+sum of the two.
+
 Do not route a non-DevPass provider through slotgate. A local server such as
 `llamacpp` (`127.0.0.1:9931`) has its own concurrency model and no provider slot
 budget, so pointing it at `127.0.0.1:8790/v1` would have slotgate spend and hold slots
@@ -338,9 +397,12 @@ budget, not a bug, and slotgate deliberately does not pre-allocate slots to suba
 Internal retries and the hold watchdog shipped together with the slot budget (the
 retry behaviour is described under [Retries](#retries)). A provider 429 that is the
 capacity rejection never reaches OpenCode: it is absorbed and retried, and the client
-only sees an error once `retry.attempts` is exhausted or the request can no longer be
-retried. `hold_warn_ms` warns about a slot held far longer than an ordinary stream but
-never releases capacity itself. See the notes in
+only sees an error once the attempt count or the [absorb
+window](#the-absorb-window) is spent, or the request can no longer be retried — and
+that answer carries a `Retry-After` hint so OpenCode's own retry waits the
+provider-driven interval instead of pausing the session on an immediate one.
+`hold_warn_ms` warns about a slot held far longer than an ordinary stream but never
+releases capacity itself. See the notes in
 [slotgate.example.yaml](slotgate.example.yaml).
 
 ## Tests
@@ -353,8 +415,8 @@ go test ./...
 
 ### Acceptance suite
 
-The eight acceptance criteria of RESEARCH.md section 9 are executable, as an end-to-end
-suite behind the `e2e` build tag:
+The eight acceptance criteria of RESEARCH.md section 9, plus the two of issue #32, are
+executable as an end-to-end suite behind the `e2e` build tag:
 
 ```sh
 go test -tags e2e ./...
@@ -365,8 +427,7 @@ own handler wiring: a YAML file loaded through `config.Load`, the resolved weigh
 the process-wide pool, the start bucket, the weigher, the retry layer and the streaming
 proxy, assembled by `newHandlerWithTransport` exactly as the process assembles them, with
 `internal/upstreamtest` as the provider, so no request reaches `api.electronhub.ai`. Each
-criterion is one named test, and the suite's package comment maps the eight to their
-names.
+criterion is one named test, and the suite's package comment maps them to their names.
 
 The criteria stated as elapsed time run inside a `testing/synctest` bubble, so "20
 requests in ten rounds" and "a request that waits ten minutes" are measured exactly and

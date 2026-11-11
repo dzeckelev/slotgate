@@ -46,6 +46,11 @@ starts:
 # slot is released for each backoff and taken again afterwards, and a retry does
 # not spend a second request-start token.
 #
+# The retry exists so an OpenCode session keeps running through a provider
+# outage instead of pausing until the user types something: a paused session
+# needs manual input, so slotgate absorbs 429 capacity rejections, 5xx bursts and
+# brief outages for as long as it can.
+#
 # `attempts` is the total number of upstream attempts, including the first, and
 # must be between 1 and 10. Only a 429 coded `concurrency_limit_exceeded` is
 # retried; a 429 for another reason (token or spend limit) and 400/402/403/404
@@ -54,11 +59,25 @@ starts:
 # `base_delay_ms` is the first backoff; each later attempt doubles it, capped by
 # `max_delay_ms` (0 means no cap), with jitter, or the wait a `Retry-After`
 # header asks for when that is longer. An honoured Retry-After is clamped to
-# `max(max_delay_ms, 10 minutes)`, so raising `max_delay_ms` raises that ceiling.
+# `max(max_delay_ms, 10 minutes)`, so raising `max_delay_ms` raises that ceiling,
+# and it is spread upward by up to half so a burst of rejections does not retry
+# in lockstep.
+#
+# `max_total_ms` bounds the whole absorb window, measured from the first upstream
+# attempt. A retry whose wait would not fit the remaining budget is not made, so
+# the request answers within the budget plus one upstream attempt. With the
+# defaults below the jittered backoff chain sums to 70-140 s and the ceiling is
+# five minutes; the time a client waits is that window plus its queue wait, so
+# keep the sum under OpenCode's headerTimeout (900 s covers the default five
+# minutes with ten minutes of queue wait). `0` means no ceiling.
+#
+# Longer outage: attempts: 10, base_delay_ms: 800, max_delay_ms: 60000,
+# max_total_ms: 600000, and raise OpenCode's headerTimeout above 900 s.
 retry:
-  attempts: 3
+  attempts: 10
   base_delay_ms: 800
-  max_delay_ms: 15000
+  max_delay_ms: 30000
+  max_total_ms: 300000
 
 # Out-of-order admission. Once the head of the queue has waited longer than
 # starvation_ms it wins as soon as its full weight is free. `0` also means the
