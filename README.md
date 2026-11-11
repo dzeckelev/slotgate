@@ -307,8 +307,36 @@ systemd-analyze --user verify deploy/slotgate.service
 `systemd-analyze verify` fails with `Command ... is not executable` until step 1 has
 put the binary at `~/.local/bin/slotgate`; that is a missing-binary check, not a unit
 error. The unit's hardening (`ProtectSystem=strict`, `ProtectHome=read-only`,
-`NoNewPrivileges=yes`) only assumes read access to the binary and the config, because
-slotgate writes no files.
+`NoNewPrivileges=yes`, the `SystemCallFilter=` allowlist) only assumes read access to
+the binary and the config, because slotgate writes no files. Each of those directives
+degrades when the host or a container manager refuses the setup: systemd logs that it
+is ignoring the sandbox step and starts the process anyway.
+
+### If the service fails with status=218/CAPABILITIES
+
+On a restricted host — a container (LXC/Incus, hardened Docker or nspawn) whose
+per-user systemd manager has no effective capabilities — the unit can crash-loop
+instead of starting, with `Restart` counting up. Look for this in
+`journalctl --user -u slotgate.service`:
+
+```
+slotgate.service: ProtectHostname=yes is configured, but UTS namespace setup is
+                 prohibited (container manager?), ignoring namespace setup.
+slotgate.service: Failed to drop capabilities: Operation not permitted
+slotgate.service: Failed at step CAPABILITIES spawning ...: Operation not permitted
+slotgate.service: Main process exited, code=exited, status=218/CAPABILITIES
+```
+
+The binary and the config are fine; only the sandbox is the problem. `ProtectKernelModules=`
+and `ProtectClock=` are the two directives that cannot degrade: they make systemd drop
+capabilities from the bounding set, which needs `CAP_SETPCAP` in the manager itself.
+The shipped unit therefore leaves them commented out under
+`# --- Optional hardening` and starts as-is on both kinds of host. If you enabled them
+(or an older copy of the unit predates this split), comment the offending directives out
+of `~/.config/systemd/user/slotgate.service` and run
+`systemctl --user daemon-reload && systemctl --user restart slotgate.service`. The
+`ProtectHostname=` line above is only a notice that the UTS namespace step was skipped,
+not the cause.
 
 ## Point OpenCode at slotgate
 

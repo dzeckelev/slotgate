@@ -27,19 +27,52 @@ StandardError=journal
 
 # The unit and the config hold no secrets: slotgate forwards the client's
 # Authorization header verbatim and never reads, stores or logs it.
+
+# --- Portable sandboxing ----------------------------------------------------
+# slotgate writes no files and needs only read access to the binary and the
+# config, loopback plus outbound TCP, and AF_UNIX for resolver and systemd
+# sockets. The directives below express that, and each one is in a form systemd
+# downgrades instead of failing when the host or a container manager refuses the
+# setup: with no mount namespace, for example, systemd logs "mount namespace
+# setup is not supported, ignoring" and starts the service anyway.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
 ProtectControlGroups=yes
-ProtectKernelModules=yes
 ProtectKernelTunables=yes
-ProtectClock=yes
 ProtectHostname=yes
 RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+# Seccomp-based restrictions need only NoNewPrivileges=, never a capability.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictNamespaces=yes
+RestrictRealtime=yes
+# slotgate creates no files; keep that true if it ever does.
+UMask=0077
+
+# --- Optional hardening: capability-dropping directives ---------------------
+# The two directives below are deliberately not enabled by default, because
+# they are the only part of a hardened unit that cannot degrade gracefully.
+# ProtectKernelModules= and ProtectClock= make the service manager drop
+# capabilities from the bounding set (PR_CAPBSET_DROP), which requires
+# CAP_SETPCAP in the manager's own effective set. A restricted container
+# (LXC/Incus, a locked-down Docker or nspawn setup) starts the per-user manager
+# with no effective capabilities, so the drop fails, the exec aborts and the
+# unit crash-loops:
+#
+#   slotgate.service: Failed to drop capabilities: Operation not permitted
+#   slotgate.service: Failed at step CAPABILITIES spawning ...: Operation not permitted
+#   slotgate.service: Main process exited, code=exited, status=218/CAPABILITIES
+#
+# Uncomment them on a normal host or on a container that grants CAP_SETPCAP to
+# the user manager. Everything above already runs there, so this is the only
+# hardening difference between the two environments.
+#ProtectKernelModules=yes
+#ProtectClock=yes
 
 [Install]
 WantedBy=default.target
