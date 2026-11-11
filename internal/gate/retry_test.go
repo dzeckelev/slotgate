@@ -1972,3 +1972,98 @@ func TestDefaultRetryChainIsMinutes(t *testing.T) {
 		t.Errorf("default backoff chain = %v, want it inside the %v absorb budget", got, policy.MaxTotal)
 	}
 }
+
+// TestRetryBudgetCoversTheReacquireWait closes the gap between the two parts of
+// a retried request's wait: the backoff and the re-admission that follows it.
+// The wait fits the budget, but the slot only comes free long after it, so the
+// request must answer when the window is spent instead of issuing another
+// attempt and overrunning the documented bound by the whole re-acquire wait.
+func TestRetryBudgetCoversTheReacquireWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 10 * time.Second
+		logger, logs := captureLogger()
+		// Capacity for one request is held by the test, so the retry queues for
+		// the slot until the hold below is released.
+		reacquireHold := make(chan struct{})
+		admitter := &fakeAdmitter{reacquireHold: reacquireHold}
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{
+				{Status: http.StatusServiceUnavailable},
+				{Status: http.StatusServiceUnavailable},
+			},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:    proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger:   logger,
+			Admitter: admitter,
+			Budget:   recordingBudget{capacity: 10, inUse: 0},
+			Resolve:  modelWeight("glm-5.3:dev", 2),
+			// Jitter 0 halves the 2s base delay to a 1s backoff, which fits the
+			// budget easily; the re-acquire is what overspends it.
+			Retry: Retry{Attempts: 3, BaseDelay: 2 * time.Second, MaxTotal: budget, Jitter: func() float64 { return 0 }},
+		})
+
+		type response struct {
+			rec  *httptest.ResponseRecorder
+			took time.Duration
+		}
+		done := make(chan response, 1)
+		start := time.Now()
+		go func() {
+			rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+			done <- response{rec: rec, took: time.Since(start)}
+		}()
+
+		// The first attempt fails.
+		synctest.Wait()
+		if n := len(u.Events()); n != 1 {
+			t.Fatalf("upstream attempts before the backoff = %d, want 1", n)
+		}
+
+		// The 1s backoff elapses and the retry queues for the slot, which the
+		// hold keeps from it.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := len(admitter.admitted()); got != 2 {
+			t.Fatalf("admissions after the backoff = %d, want the first attempt and the retry's slot request", got)
+		}
+		if n := len(u.Events()); n != 1 {
+			t.Fatalf("upstream attempts while the retry waits for capacity = %d, want 1", n)
+		}
+
+		// The slot frees far past the budget, so the retry must not be issued.
+		time.Sleep(budget + time.Second)
+		synctest.Wait()
+		if n := len(u.Events()); n != 1 {
+			t.Fatalf("upstream attempts while the retry waits for capacity = %d, want 1", n)
+		}
+		close(reacquireHold)
+
+		got := <-done
+		if n := len(u.Events()); n != 1 {
+			t.Errorf("upstream attempts = %d, want 1: no attempt may start once the window is spent", n)
+		}
+		// The wait is the 1s backoff plus the 11s the slot stayed busy, and not
+		// a moment more: the answer lands at the re-acquire, not after another
+		// attempt. The fake clock makes that exact.
+		if want := time.Second + budget + time.Second; got.took != want {
+			t.Errorf("the request answered after %v, want %v: the spent budget ends the request at the re-acquire", got.took, want)
+		}
+		assertSlotgateFailure(t, got.rec, "slotgate_retry_budget_exhausted", 1)
+		if hint := got.rec.Header().Get("Retry-After"); hint != "" {
+			t.Errorf("Retry-After on the re-acquire answer = %q, want none: the backoff is not a wait the client can act on", hint)
+		}
+		if got := admitter.released.Load(); got != 2 {
+			t.Errorf("releases = %d, want 2: the failed attempt's slot and the re-acquired one must both come back", got)
+		}
+		if !strings.Contains(logs.String(), "retry budget exhausted") {
+			t.Errorf("no budget-exhausted line:\n%s", logs.String())
+		}
+	})
+}

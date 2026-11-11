@@ -67,9 +67,11 @@ the second bound is the one that matters:
 
 - `retry.attempts` bounds the number of upstream attempts (at most `10`);
 - `retry.max_total_ms` bounds the whole window, measured from the first upstream
-  attempt, including the attempts themselves. A retry whose wait would not fit the
-  remaining budget is not made, so the request answers within the budget plus one
-  upstream attempt.
+  attempt, including the attempts themselves. The budget is consulted twice per
+  retry: a wait that would not fit the remaining budget is not made, and a slot that
+  only came free after the window was spent is given back instead of used. So the
+  request answers within the budget plus one upstream attempt, even when the retry
+  queues for capacity behind another request.
 
 With the defaults the jittered backoff chain sums to between 70.2 s and 140.4 s
 (400 ms + 800 ms + 1.6 s + 3.2 s + 6.4 s + 12.8 s + 15 s + 15 s + 15 s at the

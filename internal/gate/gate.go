@@ -230,10 +230,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // retry does not hold capacity another request could use.
 //
 // The whole absorb window is bounded twice: by the attempt count, and by
-// Retry.MaxTotal measured from the first attempt. A retry whose wait would not
-// fit the remaining budget is not made, so a provider outage cannot keep the
-// request past the budget, and the client is not left waiting after its own
-// header timeout (issue #32).
+// Retry.MaxTotal measured from the first attempt. The budget is consulted twice
+// per retry, because the client's wait has two parts: the backoff, and the
+// re-admission that follows it, which can take minutes when several requests
+// retry through one outage. A wait that would not fit the remaining budget is
+// not made, and a slot that only came free after the budget ran out is given
+// back rather than used, so a provider outage cannot keep the request past the
+// budget and the client is not left waiting after its own header timeout (issue
+// #32).
 //
 // A request body too large to hold for replay is served with a single attempt
 // and its body streamed untouched, and an honoured Retry-After is clamped to the
@@ -324,6 +328,19 @@ func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease, atte
 		if err := lease.acquireSlot(r.Context()); err != nil {
 			h.logger.Info("retry not admitted", "method", r.Method, "path", r.URL.Path, "error", err)
 			h.writeFailure(rec, aw, attempt, "slotgate_retry_abandoned", 0)
+			return
+		}
+		if !deadline.IsZero() && time.Until(deadline) <= 0 {
+			// The slot was free only after the budget ran out: several requests
+			// retrying through one outage can wait here for minutes. Starting
+			// another attempt now would overrun the documented bound by the
+			// whole re-acquire wait, so the window is re-checked here and the
+			// request answers instead of being issued again.
+			lease.releaseSlot()
+			h.logger.Info("retry budget exhausted", "method", r.Method, "path", r.URL.Path,
+				slog.Int("attempt", attempt), slog.Int("attempts", maxAttempts),
+				slog.String("stage", "reacquire"))
+			h.writeFailure(rec, aw, attempt, "slotgate_retry_budget_exhausted", 0)
 			return
 		}
 		h.logger.Info("retrying upstream failure", "method", r.Method, "path", r.URL.Path,
