@@ -30,14 +30,15 @@ lighter one fits the free remainder. `/healthz` answers `ok` locally.
 the budget is saturated:
 
 ```json
-{"capacity":10,"in_use":10,"queued":2,"oldest_wait_ms":1200,"models":{"glm-5.3:dev":2},"provider_slots_in_use":0,"absorbed_429s":0}
+{"capacity":10,"in_use":10,"queued":2,"oldest_wait_ms":1200,"models":{"glm-5.3:dev":2},"provider_slots_in_use":0,"absorbed_429s":0,"absorbed_stream_errors":0}
 ```
 
 `capacity`, `in_use`, `queued` and `oldest_wait_ms` describe the local budget (weights
 are scaled by 2, so `capacity` is 10 for a 5-slot plan); `models` counts the admitted
 requests in flight per model; `provider_slots_in_use` is the last `slots_in_use` a
 provider 429 body reported and `absorbed_429s` the number of provider rejections retried
-internally. `/healthz` and `/slots` are never admitted.
+internally; `absorbed_stream_errors` counts 200 SSE streams retried because their first
+event was invalid or missing. `/healthz` and `/slots` are never admitted.
 
 ### Retries
 
@@ -115,7 +116,35 @@ prefix and live tail — rather than retried.
 
 `400`, `402`, `403` and `404` are forwarded unchanged and never retried. Once any
 response byte has reached the client the attempt is committed, so a failure after that
-point is not retried. A retryable response that is absorbed never reaches the client;
+point is not retried.
+
+#### The first-event gate
+
+A 200 that is an SSE stream is the exception to releasing on headers: it is held until
+its first complete event has arrived and passed a minimal validity check. Slotgate
+retries the attempt when that event is an error object with no model output beside it, a
+data line whose JSON does not parse, an event with no data line, or when the stream dies
+before any event at all. The check is deliberately narrow — a well-formed `data:` line
+whose JSON parses, and not a bare `{"error": ...}` — because full protocol conformance
+is the client's job. It only catches a stream that is garbage from event one, which is
+the class that surfaced as `Invalid provider/openai-compatible-chat stream event` in
+OpenCode while the provider was answering 200.
+
+The hold reuses the retry's bounded prefix buffer: only the first event is kept, never
+more than the 64 KiB retry bound, and a first event that does not fit fails the gate
+like any other invalid one. Once the event validates, the attempt commits and every
+following byte streams untouched, so a healthy stream pays no latency beyond receiving
+that first event and reaches the client byte-identical to a direct call. The invariant
+from RESEARCH.md section 5.5 is unchanged: no byte reaches the client before the gate
+passes, and after it passes the attempt is committed and can never be retried. A stream
+that fails *after* a valid first event is therefore still passed through, logged and
+released exactly as before. Absorbed streams are counted as `absorbed_stream_errors` at
+`/slots`; if every attempt leads with an invalid event, the client receives one
+`502` with slotgate's `slotgate_retries_exhausted` JSON error rather than a 200 it would
+try to parse as SSE. The gate exists only where the retry does: with a single attempt
+configured, responses stream through exactly as before.
+
+A retryable response that is absorbed never reaches the client;
 when no further attempt can be made — the attempts ran out, the absorb budget was
 spent, or the next wait would not fit it — the client receives one response with the
 last provider status, a slotgate JSON error naming the attempt count, and, when a wait

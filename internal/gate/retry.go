@@ -341,6 +341,13 @@ type attemptWriter struct {
 	// truncated reports that more body arrived than maxRetryBody held, so a
 	// body cut mid-object cannot be trusted to parse.
 	truncated bool
+	// gate reports that the SSE gate is still deciding, so nothing of the
+	// attempt has reached the client yet.
+	gate bool
+	// gateFailed reports that the first event was invalid, or that the stream
+	// ended before one arrived. The attempt can then only be retried, exactly
+	// like a retryable status, because no byte reached the client.
+	gateFailed bool
 }
 
 func newAttemptWriter(dst http.ResponseWriter) *attemptWriter {
@@ -371,9 +378,32 @@ func (w *attemptWriter) WriteHeader(status int) {
 		// decision.
 		return
 	}
+	// A 200 that is an SSE stream is not committed on headers alone: the
+	// client stays at zero received bytes until the first complete event has
+	// been validated, so an error-first or garbage stream is still retryable
+	// (RESEARCH.md section 5.5).
+	if status == http.StatusOK && isEventStream(w.header.Get("Content-Type")) && !encodedBody(w.header) {
+		w.gate = true
+		return
+	}
 	// Everything else, the client errors 400/402/403/404 included, is
 	// forwarded as the proxy wrote it.
 	w.commit(status)
+}
+
+// isEventStream reports whether a Content-Type header names an SSE stream.
+func isEventStream(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	return strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
+}
+
+// encodedBody reports whether a response body is compressed. A compressed SSE
+// stream cannot be checked as text, and the transport only leaves it compressed
+// when the client itself asked for that encoding, so such a response is
+// committed as before rather than gated.
+func encodedBody(h http.Header) bool {
+	encoding := strings.TrimSpace(h.Get("Content-Encoding"))
+	return encoding != "" && !strings.EqualFold(encoding, "identity")
 }
 
 // commit writes the attempt's status and headers to the client exactly once.
@@ -393,6 +423,15 @@ func (w *attemptWriter) Write(p []byte) (int, error) {
 	}
 	if w.committed {
 		return w.dst.Write(p)
+	}
+	if w.gate {
+		return w.gateWrite(p)
+	}
+	if w.gateFailed {
+		// The gate rejected this attempt: its bytes are discarded so the
+		// retry can send the request again, and the proxy still sees a
+		// successful write.
+		return len(p), nil
 	}
 	// A swallowed retryable response: keep a bounded prefix for calibration
 	// and report the whole write as accepted, so the proxy finishes the
@@ -428,6 +467,167 @@ func (w *attemptWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// gateWrite holds a 200 SSE attempt until its first complete event can be
+// validated. Only the first event is buffered: once it is valid, the attempt
+// commits and this same write's remaining bytes go straight to the client.
+//
+// A first event whose JSON does not parse, an error object with no payload
+// beside it, or an event too large for the retry bound fails the gate, and the
+// retry loop treats the attempt like any other retryable failure.
+func (w *attemptWriter) gateWrite(p []byte) (int, error) {
+	// The first event may end inside this write, with the held prefix carrying
+	// part of it.
+	if end := sseEventEnd(w.body.Bytes(), p); end >= 0 {
+		if w.body.Len()+end > maxRetryBody {
+			w.failGate()
+			return len(p), nil
+		}
+		w.body.Write(p[:end])
+		return w.decideGate(p[end:], len(p))
+	}
+	if w.body.Len()+len(p) > maxRetryBody {
+		// No complete event fits the bound, so the stream is not a healthy one:
+		// the first event of a real provider is small.
+		w.failGate()
+		return len(p), nil
+	}
+	w.body.Write(p)
+	return len(p), nil
+}
+
+// decideGate settles the gate on the held first event, writes the attempt to
+// the client when it is valid, and streams rest after it untouched. written is
+// how much of the caller's write this call accepted, which is always all of it.
+func (w *attemptWriter) decideGate(rest []byte, written int) (int, error) {
+	if !validFirstEvent(w.body.Bytes()) {
+		w.failGate()
+		return written, nil
+	}
+	w.gate = false
+	w.commit(w.code)
+	_, _ = w.dst.Write(w.body.Bytes())
+	w.body.Reset()
+	if len(rest) == 0 {
+		return written, nil
+	}
+	_, err := w.dst.Write(rest)
+	return written, err
+}
+
+// failGate marks the attempt as one the retry can absorb. Nothing of it reached
+// the client, so the bytes are dropped.
+func (w *attemptWriter) failGate() {
+	w.gate = false
+	w.gateFailed = true
+	w.body.Reset()
+}
+
+// abortGate marks a stream that ended before its first event was validated,
+// which is the other way a 200 SSE attempt can fail with zero bytes sent: the
+// upstream dropped the connection, or the response said 200 and then carried no
+// event at all.
+func (w *attemptWriter) abortGate() {
+	if w.gate {
+		w.failGate()
+	}
+}
+
+// sseEventEnd returns the number of bytes of p that complete the first SSE
+// event whose terminator starts in prefix (which may hold part of it) and ends
+// in p, or -1 when p does not complete an event. Both line endings are
+// accepted, because a provider may use CRLF.
+func sseEventEnd(prefix, p []byte) int {
+	// A terminator can straddle the boundary only through the last three bytes
+	// of the prefix: "\r\n\r\n" is the longest. It is checked first, because a
+	// later terminator inside p belongs to a later event.
+	const overlap = 3
+	if len(prefix) > 0 {
+		tail := prefix[max(len(prefix)-overlap, 0):]
+		joined := make([]byte, 0, len(tail)+len(p))
+		joined = append(joined, tail...)
+		joined = append(joined, p...)
+		if end := terminatorEnd(joined); end > len(tail) {
+			return end - len(tail)
+		}
+	}
+	return terminatorEnd(p)
+}
+
+// terminatorEnd returns the length of the first complete blank line in b, or -1.
+func terminatorEnd(b []byte) int {
+	lf := bytes.Index(b, []byte("\n\n"))
+	crlf := bytes.Index(b, []byte("\r\n\r\n"))
+	switch {
+	case crlf >= 0 && (lf < 0 || crlf < lf):
+		return crlf + 4
+	case lf >= 0:
+		return lf + 2
+	}
+	return -1
+}
+
+// validFirstEvent reports whether an SSE event is proof that the stream is a
+// real one: at least one data line whose JSON parses, and not a bare error
+// object with no payload beside it (issue #38). Full protocol conformance is
+// the client's job; the gate only catches "the stream is garbage from event
+// one".
+func validFirstEvent(event []byte) bool {
+	var data bytes.Buffer
+	for line := range bytes.SplitSeq(event, []byte("\n")) {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		value, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok {
+			continue
+		}
+		value = bytes.TrimPrefix(value, []byte(" "))
+		if data.Len() > 0 {
+			data.WriteByte('\n')
+		}
+		data.Write(value)
+	}
+	payload := bytes.TrimSpace(data.Bytes())
+	if len(payload) == 0 {
+		return false
+	}
+	if bytes.Equal(payload, []byte("[DONE]")) {
+		// The OpenAI end-of-stream sentinel is a complete, well-formed stream
+		// even when it is the only event.
+		return true
+	}
+	var parsed any
+	if err := json.Unmarshal(payload, &parsed); err != nil {
+		return false
+	}
+	object, ok := parsed.(map[string]any)
+	if !ok {
+		// A JSON value that is not an object cannot be the provider's error
+		// envelope, so it is not the garbage this gate is for.
+		return true
+	}
+	if errorValue, has := object["error"]; has && errorValue != nil {
+		if hasChoice(object) {
+			return true
+		}
+		return false
+	}
+	if kind, _ := object["type"].(string); kind == "error" && !hasChoice(object) {
+		return false
+	}
+	return true
+}
+
+// hasChoice reports whether a decoded event object carries model output, which
+// distinguishes a real first chunk from an error envelope that also names an
+// error type.
+func hasChoice(object map[string]any) bool {
+	for _, key := range []string{"choices", "delta", "content"} {
+		if _, ok := object[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // FlushError is what http.ResponseController uses. A swallowed attempt is not
 // flushed to the client; a committed one flushes as it always did.
 func (w *attemptWriter) FlushError() error {
@@ -446,6 +646,11 @@ func (w *attemptWriter) Unwrap() http.ResponseWriter { return w.dst }
 // other reason than the capacity rejection is not retryable, and is replayed to
 // the client as the provider wrote it.
 func (w *attemptWriter) retryable() bool {
+	if w.gateFailed {
+		// The first SSE event was invalid, or the stream ended before one, and
+		// nothing reached the client: the attempt can be retried.
+		return !w.committed
+	}
 	return w.wroteHeader && !w.committed && retryStatus(w.code) && retryBody(w.code, w.body.Bytes(), w.truncated)
 }
 
@@ -642,6 +847,9 @@ type Calibration interface {
 	// Absorbed429 is the number of provider 429s retried internally instead of
 	// being returned to the client.
 	Absorbed429() int64
+	// AbsorbedStreams is the number of 200 SSE streams retried internally
+	// because their first event was invalid or missing (issue #38).
+	AbsorbedStreams() int64
 }
 
 // observer is the write side of a Calibration: the retry layer records what a
@@ -650,6 +858,7 @@ type Calibration interface {
 // concrete type.
 type observer interface {
 	observe(report providerReport, reportOK bool)
+	observeStream()
 }
 
 // calibration is the Calibration the retry layer writes to. It is safe for
@@ -661,6 +870,7 @@ type calibration struct {
 	mu         sync.Mutex
 	slotsInUse int64
 	absorbed   int64
+	streams    int64
 }
 
 // NewCalibration returns a Calibration that records the provider signals the
@@ -684,6 +894,20 @@ func (c *calibration) Absorbed429() int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.absorbed
+}
+
+func (c *calibration) AbsorbedStreams() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.streams
+}
+
+// observeStream records one 200 SSE stream the gate rejected before any byte
+// reached the client.
+func (c *calibration) observeStream() {
+	c.mu.Lock()
+	c.streams++
+	c.mu.Unlock()
 }
 
 // observe records one absorbed 429. reportOK is false when the body did not

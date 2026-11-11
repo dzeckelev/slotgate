@@ -649,7 +649,7 @@ func (b *failingBody) Read(p []byte) (int, error) {
 		return 0, errors.New("upstream aborted mid-stream")
 	}
 	b.done = true
-	return copy(p, "data: partial\n\n"), nil
+	return copy(p, "data: {\"partial\":true}\n\n"), nil
 }
 
 func (b *failingBody) Close() error { return nil }
@@ -690,7 +690,7 @@ func TestRetryDoesNotRetryAfterStreaming(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("client status = %d, want %d", rec.Code, http.StatusOK)
 		}
-		if got := rec.Body.String(); got != "data: partial\n\n" {
+		if got := rec.Body.String(); got != "data: {\"partial\":true}\n\n" {
 			t.Errorf("client body = %q, want the streamed prefix verbatim", got)
 		}
 		if got := calls.Load(); got != 1 {
@@ -699,8 +699,305 @@ func TestRetryDoesNotRetryAfterStreaming(t *testing.T) {
 	})
 }
 
-// TestAttemptWriterStopsBeingRetryable pins the writer's own rule: the first
-// body byte commits the attempt.
+// TestRetryAbsorbsInvalidFirstEvent is the acceptance case of issue #38: a
+// provider that answers 200 and then leads its SSE stream with an error object
+// or garbage is retried while the client is still at zero received bytes, so the
+// client sees one clean stream from the second attempt.
+func TestRetryAbsorbsInvalidFirstEvent(t *testing.T) {
+	tests := []struct {
+		name  string
+		first string
+	}{
+		{name: "error object", first: upstreamtest.ErrorFirstEvent},
+		{name: "malformed json", first: upstreamtest.MalformedFirstEvent},
+		{name: "empty data line", first: "data:\n\n"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logger, logs := captureLogger()
+				cal := NewCalibration(logger, nil)
+				u := upstreamtest.New(t, upstreamtest.Options{
+					Limit:  5,
+					Chunks: 2,
+					Faults: []upstreamtest.Fault{{FirstEvent: tc.first}},
+				})
+				base, err := url.Parse(u.URL())
+				if err != nil {
+					t.Fatalf("parse upstream URL: %v", err)
+				}
+				h := New(Options{
+					Proxy:       proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+					Logger:      logger,
+					Calibration: cal,
+					Retry:       Retry{Attempts: 3, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+				})
+
+				// A control request with no fault says what a healthy stream of
+				// this double is, byte for byte.
+				control := upstreamtest.New(t, upstreamtest.Options{Limit: 5, Chunks: 2})
+				controlBase, err := url.Parse(control.URL())
+				if err != nil {
+					t.Fatalf("parse control URL: %v", err)
+				}
+				plain := New(Options{
+					Proxy:  proxy.New(proxy.Config{Upstream: controlBase, Transport: control.Client().Transport}),
+					Logger: slog.New(slog.DiscardHandler),
+				})
+				want := do(t, plain, `{"model":"glm-5.3:dev"}`).Body.String()
+
+				rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("client status = %d, want %d; body %q", rec.Code, http.StatusOK, rec.Body.String())
+				}
+				if got := rec.Body.String(); got != want {
+					t.Errorf("client stream differs from a healthy one:\ngot  %q\nwant %q", got, want)
+				}
+				if got := len(u.Events()); got != 2 {
+					t.Errorf("upstream attempts = %d, want 2: the invalid first event is absorbed", got)
+				}
+				if got := cal.AbsorbedStreams(); got != 1 {
+					t.Errorf("AbsorbedStreams = %d, want 1", got)
+				}
+				if got := cal.Absorbed429(); got != 0 {
+					t.Errorf("Absorbed429 = %d, want 0: this is not a capacity rejection", got)
+				}
+				if got := logs.String(); !strings.Contains(got, "attempts=2") {
+					t.Errorf("request log has no attempts=2:\n%s", got)
+				}
+				if got := logs.String(); !strings.Contains(got, "absorbed invalid stream") {
+					t.Errorf("log has no absorbed-stream line:\n%s", got)
+				}
+			})
+		})
+	}
+}
+
+// TestSSEGatePassesHealthyStreamByteIdentical keeps the gate transparent: with
+// the retry enabled, a healthy stream reaches the client exactly as the
+// pass-through proxy would have written it, in one attempt.
+func TestSSEGatePassesHealthyStreamByteIdentical(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := upstreamtest.New(t, upstreamtest.Options{Limit: 5, Chunks: 3})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		plain := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+		})
+		want := do(t, plain, `{"model":"glm-5.3:dev"}`).Body.String()
+
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 3, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if got := rec.Body.String(); got != want {
+			t.Errorf("client stream = %q, want the pass-through bytes %q", got, want)
+		}
+		if got := len(u.Events()); got != 2 {
+			t.Errorf("upstream attempts = %d, want 2: one control request and one gated request", got)
+		}
+	})
+}
+
+// TestInvalidFirstEventExhaustedAnswersBadGateway pins the answer when every
+// attempt leads with garbage: the client gets one slotgate JSON error with a
+// status that describes a failed upstream, never a 200 it would parse as SSE.
+func TestInvalidFirstEventExhaustedAnswersBadGateway(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{
+				{FirstEvent: "data: {\"error\":{\"message\":\"nope\"}}\n\n"},
+				{FirstEvent: "data: {\"error\":{\"message\":\"nope\"}}\n\n"},
+			},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 2, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if got, want := rec.Code, http.StatusBadGateway; got != want {
+			t.Errorf("client status = %d, want %d: a stream slotgate never committed is not a 200", got, want)
+		}
+		assertSlotgateFailure(t, rec, "slotgate_retries_exhausted", 2)
+		if n := len(u.Events()); n != 2 {
+			t.Errorf("upstream attempts = %d, want 2", n)
+		}
+	})
+}
+
+// TestValidFirstEvent pins the gate's minimal protocol check: a data line whose
+// JSON parses, and not a bare error object.
+func TestValidFirstEvent(t *testing.T) {
+	tests := []struct {
+		name  string
+		event string
+		want  bool
+	}{
+		{name: "delta chunk", event: "event: content_block_delta\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n", want: true},
+		{name: "done sentinel", event: "data: [DONE]\n\n", want: true},
+		{name: "bare object", event: "data: {\"id\":\"x\"}\n\n", want: true},
+		{name: "error object", event: "data: {\"error\":{\"message\":\"boom\"}}\n\n", want: false},
+		{name: "typed error", event: "data: {\"type\":\"error\",\"message\":\"boom\"}\n\n", want: false},
+		{name: "error with choices", event: "data: {\"error\":null,\"choices\":[]}\n\n", want: true},
+		{name: "malformed json", event: "data: {boom\n\n", want: false},
+		{name: "no data line", event: "event: ping\n\n", want: false},
+		{name: "empty data", event: "data:\n\n", want: false},
+		{name: "crlf", event: "data: {\"ok\":true}\r\n\r\n", want: true},
+		{name: "multi line json", event: "data: {\"ok\":\ndata: true}\n\n", want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := validFirstEvent([]byte(tc.event)); got != tc.want {
+				t.Errorf("validFirstEvent(%q) = %v, want %v", tc.event, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSSEGateIgnoresNonSSE200 pins the scope: a plain JSON completion is not
+// gated, so it commits on headers exactly as before.
+func TestSSEGateIgnoresNonSSE200(t *testing.T) {
+	rec := httptest.NewRecorder()
+	aw := newAttemptWriter(rec)
+	aw.Header().Set("Content-Type", "application/json")
+	aw.WriteHeader(http.StatusOK)
+	if !aw.committed {
+		t.Error("a JSON 200 did not commit on headers, want the gate to skip it")
+	}
+	if _, err := aw.Write([]byte(`{"id":"x"}`)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if got := rec.Body.String(); got != `{"id":"x"}` {
+		t.Errorf("client body = %q, want the provider's JSON", got)
+	}
+}
+
+// TestSSEGateBoundFailsTheAttempt keeps the hold bounded: a first event larger
+// than the retry bound cannot be validated, so the attempt fails the gate rather
+// than growing the buffer.
+func TestSSEGateBoundFailsTheAttempt(t *testing.T) {
+	rec := httptest.NewRecorder()
+	aw := newAttemptWriter(rec)
+	aw.Header().Set("Content-Type", "text/event-stream")
+	aw.WriteHeader(http.StatusOK)
+	if !aw.gate {
+		t.Fatal("a 200 SSE response did not arm the gate")
+	}
+
+	huge := "data: {\"payload\":\"" + strings.Repeat("x", maxRetryBody) + "\"}\n\n"
+	if _, err := aw.Write([]byte(huge)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if !aw.gateFailed || aw.committed {
+		t.Errorf("committed = %v, gateFailed = %v; want the oversized event to fail the gate", aw.committed, aw.gateFailed)
+	}
+	if !aw.retryable() {
+		t.Error("a gate failure reports not retryable, want it retried")
+	}
+	if got := rec.Body.String(); got != "" {
+		t.Errorf("client body = %q, want nothing: the held stream must not reach the client", got)
+	}
+}
+
+// TestSSEGateRetriesAnEmptyStream covers a 200 SSE response that carries no
+// event at all: nothing reached the client, so the attempt is retried instead of
+// committing headers with no stream behind them.
+func TestSSEGateRetriesAnEmptyStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int64
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: {\"ok\":true}\n\n")),
+				Request:    r,
+			}, nil
+		})
+		base, err := url.Parse("http://upstream.invalid")
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 2, BaseDelay: time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if got := rec.Body.String(); got != "data: {\"ok\":true}\n\n" {
+			t.Errorf("client body = %q, want the second attempt's stream", got)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Errorf("upstream attempts = %d, want 2", got)
+		}
+	})
+}
+
+// TestSSEGateHandlesSplitFirstEvent pins the hold across write boundaries: the
+// proxy's copy loop may deliver the first event in several reads, including a
+// read that carries only the blank line ending it. The event is reassembled, and
+// the client still receives every byte in order.
+func TestSSEGateHandlesSplitFirstEvent(t *testing.T) {
+	first := "event: content_block_delta\ndata: {\"choices\":[{\"delta\":{}}]}\n\n"
+	rest := "event: content_block_delta\ndata: {\"choices\":[{\"delta\":{}}]}\n\n"
+	whole := first + rest
+	rec := httptest.NewRecorder()
+	aw := newAttemptWriter(rec)
+	aw.Header().Set("Content-Type", "text/event-stream")
+	aw.WriteHeader(http.StatusOK)
+
+	// The first write stops inside the data line, the second completes the
+	// event but for its final newline, and the third carries that newline plus
+	// the rest of the stream.
+	cut := strings.Index(first, "choices") + 3
+	for _, part := range []string{whole[:cut], whole[cut : len(first)-1], whole[len(first)-1:]} {
+		if _, err := aw.Write([]byte(part)); err != nil {
+			t.Fatalf("Write(%q): %v", part, err)
+		}
+	}
+
+	if !aw.committed || aw.gate || aw.gateFailed {
+		t.Errorf("committed = %v, gate = %v, gateFailed = %v; want the stream committed after its first event", aw.committed, aw.gate, aw.gateFailed)
+	}
+	if got := rec.Body.String(); got != whole {
+		t.Errorf("client body = %q, want the provider's bytes %q", got, whole)
+	}
+	if got := aw.body.Len(); got != 0 {
+		t.Errorf("held bytes after the commit = %d, want 0: nothing is buffered past the first event", got)
+	}
+}
+
 func TestAttemptWriterStopsBeingRetryable(t *testing.T) {
 	rec := httptest.NewRecorder()
 	aw := newAttemptWriter(rec)
@@ -1463,7 +1760,7 @@ func TestRetryReplaysBodyAtTheBound(t *testing.T) {
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-				Body:       io.NopCloser(strings.NewReader("data: ok\n\n")),
+				Body:       io.NopCloser(strings.NewReader("data: {\"ok\":true}\n\n")),
 				Request:    r,
 			}, nil
 		})
@@ -1593,7 +1890,7 @@ func TestRetryCoversTransportErrors(t *testing.T) {
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-				Body:       io.NopCloser(strings.NewReader("data: ok\n\n")),
+				Body:       io.NopCloser(strings.NewReader("data: {\"ok\":true}\n\n")),
 				Request:    r,
 			}, nil
 		})
@@ -1612,7 +1909,7 @@ func TestRetryCoversTransportErrors(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("client status = %d, want %d after the transport error was retried; body %q", rec.Code, http.StatusOK, rec.Body.String())
 		}
-		if got := rec.Body.String(); got != "data: ok\n\n" {
+		if got := rec.Body.String(); got != "data: {\"ok\":true}\n\n" {
 			t.Errorf("client body = %q, want the successful attempt's stream", got)
 		}
 		if got := calls.Load(); got != 2 {

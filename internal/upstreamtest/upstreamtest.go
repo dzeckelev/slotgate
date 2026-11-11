@@ -29,7 +29,10 @@
 // does not depend on the ledger; a 5xx fault is served only for a request the
 // slot rule admits, because that is what the provider does under burst: a
 // request is charged and then fails, and the slot is free again once the fault
-// has been written.
+// has been written. A fault with FirstEvent set is not a failure status at all:
+// it is a 200 stream whose first event is the fault's bytes, which is how a
+// provider that opens a stream and then leads it with garbage is reproduced
+// (issue #38).
 //
 // # Streaming
 //
@@ -163,6 +166,12 @@ type Fault struct {
 	// Body overrides the default body, which is FailureBody for 429 and the
 	// status text otherwise.
 	Body string
+	// FirstEvent, when set, serves a 200 text/event-stream response whose
+	// first event is these bytes verbatim, followed by the normal chunks. It
+	// is how a test reproduces a provider that opens the stream and then sends
+	// an error object or garbage as its first event (issue #38). Status is
+	// ignored for such a fault: the response is always the 200 stream.
+	FirstEvent string
 }
 
 // Event is what one request to the double did, recorded once its handler
@@ -293,6 +302,16 @@ func (u *Upstream) Reset() { u.b.reset() }
 
 // SSEPayload returns the payload of chunk i.
 func SSEPayload(i int) string { return strconv.Itoa(SSEChunks + i) }
+
+// ErrorFirstEvent is the first event of a stream the provider opens and then
+// fails: a JSON error object and no model output. A test uses it as
+// Fault.FirstEvent to reproduce the shape that surfaced as "Invalid stream
+// event" in the client (issue #38).
+const ErrorFirstEvent = `data: {"error":{"message":"upstream failed","type":"error","code":500}}` + "\n\n"
+
+// MalformedFirstEvent is the first event of a stream whose data line is not
+// JSON at all.
+const MalformedFirstEvent = "data: {not json\n\n"
 
 // Payloads returns the payloads of the chunks of a response with n chunks.
 func Payloads(n int) []string {
@@ -491,6 +510,13 @@ func (b *behaviour) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer b.release(ev.Weight)
 
+	if hasFault && fault.FirstEvent != "" {
+		// A success response with a chosen first event, then the normal
+		// chunks: the provider opened the stream and led with garbage.
+		b.writeStream(w, r, &ev, fault.FirstEvent)
+		b.record(ev, ev.Cancelled)
+		return
+	}
 	if hasFault {
 		b.serveFault(w, ev, fault)
 		return
@@ -506,7 +532,7 @@ func (b *behaviour) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.record(ev, true)
 		return
 	}
-	b.writeStream(w, r, &ev)
+	b.writeStream(w, r, &ev, "")
 	b.record(ev, ev.Cancelled)
 }
 
@@ -532,7 +558,7 @@ func (b *behaviour) waitHold(r *http.Request) bool {
 // and reach the client only when the handler returns: the double would then
 // hide the incremental delivery it exists to reproduce, and a mid-stream write
 // error would stay invisible until the end.
-func (b *behaviour) writeStream(w http.ResponseWriter, r *http.Request, ev *Event) {
+func (b *behaviour) writeStream(w http.ResponseWriter, r *http.Request, ev *Event, first string) {
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -559,7 +585,11 @@ func (b *behaviour) writeStream(w http.ResponseWriter, r *http.Request, ev *Even
 			ev.Cancelled = true
 			return
 		}
-		if _, err := io.WriteString(w, sseChunk(i, b.chunks)); err != nil {
+		chunk := sseChunk(i, b.chunks)
+		if i == 0 && first != "" {
+			chunk = first
+		}
+		if _, err := io.WriteString(w, chunk); err != nil {
 			// The connection is gone: the client cancelled or the server is
 			// closing. No further chunk can be delivered.
 			ev.Cancelled = true
