@@ -116,8 +116,9 @@ response byte has reached the client the attempt is committed, so a failure afte
 point is not retried. A retryable response that is absorbed never reaches the client;
 when no further attempt can be made — the attempts ran out, the absorb budget was
 spent, or the next wait would not fit it — the client receives one response with the
-last provider status, a slotgate JSON error naming the attempt count, and a
-`Retry-After` header with the wait that would have preceded the next attempt:
+last provider status, a slotgate JSON error naming the attempt count, and, when a wait
+slotgate would have served describes one the client can act on, a `Retry-After` header
+with that wait:
 
 ```json
 {"error":{"type":"slotgate_retries_exhausted","attempts":10,"code":"concurrency_limit_exceeded","limit":5,"slots_requested":2,"slots_in_use":5}}
@@ -133,7 +134,11 @@ The error type is `slotgate_retries_exhausted` when the attempt count ran out an
 `slotgate_retry_budget_exhausted` when the absorb window did; both mean "slotgate
 retried as long as it could". The `Retry-After` hint exists so OpenCode's own retry
 chain waits the provider-driven interval instead of retrying into the same outage
-immediately, which is what made an exhausted provider failure pause a session.
+immediately, which is what made an exhausted provider failure pause a session. It
+carries the clamped, jittered wait slotgate itself would have made, never the
+provider's raw header, and the answers that have no such wait — the retry that ran out
+of budget while queued for capacity, and the retry abandoned because the client left —
+carry no `Retry-After` at all.
 
 `attempts` counts attempts, not wire requests. Each attempt rewinds the buffered body
 and sets `r.GetBody`, which lets `http.Transport` transparently re-send a request whose

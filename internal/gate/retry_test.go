@@ -2067,3 +2067,112 @@ func TestRetryBudgetCoversTheReacquireWait(t *testing.T) {
 		}
 	})
 }
+
+// hugeRetryAfter is the value a misbehaving upstream sends to pin a request for a
+// day: it must never reach the client unclamped, and never at all on an answer
+// that carries no hint of its own.
+const hugeRetryAfter = 24 * time.Hour
+
+// TestReacquireBudgetAnswerDropsTheProviderRetryAfter covers the leak on the
+// re-acquire budget path: the attempt was held with the provider's raw
+// Retry-After, the header map is copied onto slotgate's own answer, and this path
+// passes no hint. The client must not receive the provider's `86400` from
+// slotgate after the window it did honour was clamped to ten minutes.
+func TestReacquireBudgetAnswerDropsTheProviderRetryAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The clamped wait (ten minutes, jitter pinned to zero) fits the eleven
+		// minute budget, so the retry is made and the re-acquire is what
+		// overspends the window.
+		const budget = 11 * time.Minute
+		reacquireHold := make(chan struct{})
+		admitter := &fakeAdmitter{reacquireHold: reacquireHold}
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{
+				{Status: http.StatusServiceUnavailable, RetryAfter: hugeRetryAfter},
+				{Status: http.StatusServiceUnavailable},
+			},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:    proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger:   slog.New(slog.DiscardHandler),
+			Admitter: admitter,
+			Resolve:  modelWeight("glm-5.3:dev", 2),
+			Retry:    Retry{Attempts: 3, BaseDelay: time.Millisecond, MaxTotal: budget, Jitter: func() float64 { return 0 }},
+		})
+
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- do(t, h, `{"model":"glm-5.3:dev"}`) }()
+
+		// The honoured wait is the clamped ten minutes, not the day asked for.
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		if got := len(admitter.admitted()); got != 2 {
+			t.Fatalf("admissions after the honoured wait = %d, want the first attempt and the retry's slot request", got)
+		}
+
+		// The slot frees only after the budget is spent.
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		close(reacquireHold)
+
+		rec := <-done
+		assertSlotgateFailure(t, rec, "slotgate_retry_budget_exhausted", 1)
+		if got := rec.Header().Get("Retry-After"); got != "" {
+			t.Errorf("Retry-After on the re-acquire budget answer = %q, want none: the provider's raw value must not survive the clamped, unhinted answer", got)
+		}
+		if n := len(u.Events()); n != 1 {
+			t.Errorf("upstream attempts = %d, want 1", n)
+		}
+	})
+}
+
+// TestAbandonedAnswerDropsTheProviderRetryAfter is the same rule on the other
+// unhinted path: a client that leaves during the honoured wait gets
+// slotgate_retry_abandoned, and that answer must not carry the provider's raw
+// Retry-After either.
+func TestAbandonedAnswerDropsTheProviderRetryAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{{Status: http.StatusServiceUnavailable, RetryAfter: hugeRetryAfter}},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry:  Retry{Attempts: 3, BaseDelay: time.Millisecond, Jitter: func() float64 { return 0 }},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.3:dev"}`))
+		req = req.WithContext(ctx)
+		rec := httptest.NewRecorder()
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.ServeHTTP(rec, req)
+		}()
+		// The attempt fails and the honoured wait starts; the client leaves
+		// during it.
+		synctest.Wait()
+		cancel()
+		wg.Wait()
+
+		assertSlotgateFailure(t, rec, "slotgate_retry_abandoned", 1)
+		if got := rec.Header().Get("Retry-After"); got != "" {
+			t.Errorf("Retry-After on the abandoned answer = %q, want none: the provider's raw value must not survive", got)
+		}
+	})
+}

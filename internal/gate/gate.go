@@ -392,7 +392,10 @@ func (h *Handler) warnReplayCapped(r *http.Request) {
 // A positive retryAfter becomes a Retry-After header on the answer: it is the
 // wait slotgate would have served next, so the client's own retry chain follows
 // the provider's cadence instead of retrying immediately into the same outage
-// (issue #32).
+// (issue #32). Any Retry-After the attempt itself carried is dropped first: the
+// value must be the one slotgate decided on, clamped and jittered, never the
+// provider's raw header, which an unclamped `86400` would otherwise smuggle past
+// the ceiling on the paths that answer with no hint at all.
 func (h *Handler) writeFailure(rec *recorder, aw *attemptWriter, attempts int, kind string, retryAfter time.Duration) {
 	body := failureBody(aw, attempts, kind)
 	header := rec.Header()
@@ -405,6 +408,7 @@ func (h *Handler) writeFailure(rec *recorder, aw *attemptWriter, attempts int, k
 	header.Del("Content-Length")
 	header.Del("Content-Encoding")
 	header.Set("Content-Type", "application/json")
+	header.Del("Retry-After")
 	if retryAfter > 0 {
 		header.Set("Retry-After", retryAfterHeader(retryAfter))
 	}
