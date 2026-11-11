@@ -229,6 +229,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // before the backoff and takes it again afterwards, so a request waiting to
 // retry does not hold capacity another request could use.
 //
+// The whole absorb window is bounded twice: by the attempt count, and by
+// Retry.MaxTotal measured from the first attempt. The budget is consulted twice
+// per retry, because the client's wait has two parts: the backoff, and the
+// re-admission that follows it. A wait that would not fit the remaining budget is
+// not made, and a slot that only came free after the budget ran out is given back
+// rather than used, so no attempt starts past the budget. The re-admission itself
+// is not bounded by it: while the retry queues for capacity the answer waits for
+// the slot, bounded only by the client's context, so that path can answer past the
+// budget (issue #32).
+//
 // A request body too large to hold for replay is served with a single attempt
 // and its body streamed untouched, and an honoured Retry-After is clamped to the
 // retry's ceiling so a misbehaving upstream cannot pin the request indefinitely.
@@ -260,6 +270,14 @@ func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease, atte
 		return
 	}
 
+	// deadline is the end of the absorb window, or the zero time when the
+	// configuration asks for no ceiling. It is measured from the first attempt,
+	// so the budget covers the attempts themselves as well as the waits.
+	var deadline time.Time
+	if total := h.retry.maxTotal(); total > 0 {
+		deadline = time.Now().Add(total)
+	}
+
 	for attempt := 1; ; attempt++ {
 		replay.rewind(r)
 		aw := newAttemptWriter(rec)
@@ -276,35 +294,53 @@ func (h *Handler) forward(r *http.Request, rec *recorder, lease *slotLease, atte
 		failure := aw.code
 		lease.releaseSlot()
 		h.calibrate(failure, aw.body.Bytes())
+		// next is the wait this retry would make, and the wait the client is
+		// told to use if this attempt is the last one: OpenCode's own retry then
+		// follows the provider's cadence instead of hitting the outage again
+		// immediately, which is what paused a session for good (issue #32).
+		next := h.nextWait(r, aw, attempt)
 		if attempt >= maxAttempts {
 			// Retries exhausted: the client answers with a single response
 			// that names the attempt count, in the provider's JSON error shape.
-			h.writeFailure(rec, aw, attempt, "slotgate_retries_exhausted")
+			h.writeFailure(rec, aw, attempt, "slotgate_retries_exhausted", next)
 			return
 		}
-
-		delay := h.retry.delay(attempt)
-		if after, ok := retryAfter(aw.header, time.Now()); ok {
-			if ceiling := h.retry.maxRetryAfter(); after > ceiling {
-				h.logger.Warn("Retry-After exceeds the honoured ceiling", "method", r.Method,
-					"path", r.URL.Path, slog.Int64("retry_after_ms", after.Milliseconds()),
-					slog.Int64("honoured_ms", ceiling.Milliseconds()))
-				after = ceiling
-			}
-			if after > delay {
-				delay = after
+		if !deadline.IsZero() {
+			if remaining := time.Until(deadline); remaining <= 0 || next > remaining {
+				// The wait does not fit the absorb budget, so the request
+				// answers now with the wait the client should use instead of
+				// burning the rest of the window on a provider that is down.
+				h.logger.Info("retry budget exhausted", "method", r.Method, "path", r.URL.Path,
+					slog.Int("attempt", attempt), slog.Int("attempts", maxAttempts),
+					slog.Int64("retry_after_ms", next.Milliseconds()),
+					slog.Int64("remaining_ms", max(remaining, 0).Milliseconds()))
+				h.writeFailure(rec, aw, attempt, "slotgate_retry_budget_exhausted", next)
+				return
 			}
 		}
-		if err := wait(r.Context(), delay); err != nil {
+		if err := wait(r.Context(), next); err != nil {
 			// The client is gone; the write below fails harmlessly, and the
 			// answer still names how far the request got.
 			h.logger.Info("retry abandoned", "method", r.Method, "path", r.URL.Path, "error", err)
-			h.writeFailure(rec, aw, attempt, "slotgate_retry_abandoned")
+			h.writeFailure(rec, aw, attempt, "slotgate_retry_abandoned", 0)
 			return
 		}
 		if err := lease.acquireSlot(r.Context()); err != nil {
 			h.logger.Info("retry not admitted", "method", r.Method, "path", r.URL.Path, "error", err)
-			h.writeFailure(rec, aw, attempt, "slotgate_retry_abandoned")
+			h.writeFailure(rec, aw, attempt, "slotgate_retry_abandoned", 0)
+			return
+		}
+		if !deadline.IsZero() && time.Until(deadline) <= 0 {
+			// The slot was free only after the budget ran out: several requests
+			// retrying through one outage can wait here for minutes. Starting
+			// another attempt now would overrun the documented bound by the
+			// whole re-acquire wait, so the window is re-checked here and the
+			// request answers instead of being issued again.
+			lease.releaseSlot()
+			h.logger.Info("retry budget exhausted", "method", r.Method, "path", r.URL.Path,
+				slog.Int("attempt", attempt), slog.Int("attempts", maxAttempts),
+				slog.String("stage", "reacquire"))
+			h.writeFailure(rec, aw, attempt, "slotgate_retry_budget_exhausted", 0)
 			return
 		}
 		h.logger.Info("retrying upstream failure", "method", r.Method, "path", r.URL.Path,
@@ -352,7 +388,15 @@ func (h *Handler) warnReplayCapped(r *http.Request) {
 // the provider's bytes: the response is slotgate's own JSON error, and only what
 // the provider said about the failure is carried over. The provider's body
 // framing headers go with its body, so the answer describes itself correctly.
-func (h *Handler) writeFailure(rec *recorder, aw *attemptWriter, attempts int, kind string) {
+//
+// A positive retryAfter becomes a Retry-After header on the answer: it is the
+// wait slotgate would have served next, so the client's own retry chain follows
+// the provider's cadence instead of retrying immediately into the same outage
+// (issue #32). Any Retry-After the attempt itself carried is dropped first: the
+// value must be the one slotgate decided on, clamped and jittered, never the
+// provider's raw header, which an unclamped `86400` would otherwise smuggle past
+// the ceiling on the paths that answer with no hint at all.
+func (h *Handler) writeFailure(rec *recorder, aw *attemptWriter, attempts int, kind string, retryAfter time.Duration) {
 	body := failureBody(aw, attempts, kind)
 	header := rec.Header()
 	commitHeader(header, aw.header)
@@ -364,6 +408,10 @@ func (h *Handler) writeFailure(rec *recorder, aw *attemptWriter, attempts int, k
 	header.Del("Content-Length")
 	header.Del("Content-Encoding")
 	header.Set("Content-Type", "application/json")
+	header.Del("Retry-After")
+	if retryAfter > 0 {
+		header.Set("Retry-After", retryAfterHeader(retryAfter))
+	}
 	rec.WriteHeader(aw.code)
 	if _, err := rec.Write(body); err != nil {
 		// The client is gone; the failed write needs no further handling.

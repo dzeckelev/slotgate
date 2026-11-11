@@ -37,6 +37,14 @@ type Retry struct {
 	BaseDelay time.Duration
 	// MaxDelay caps the exponential backoff. Zero means no cap.
 	MaxDelay time.Duration
+	// MaxTotal bounds the whole absorb window, measured from the first attempt.
+	// A retry whose wait would not fit the remaining budget is not made, and a
+	// slot that only came free after the window was spent is given back unused,
+	// so no attempt starts past the budget. A retry that queues for re-admission
+	// can answer past the budget: that wait is bounded only by the client's
+	// context. Zero means no ceiling, which only an explicit configuration asks
+	// for.
+	MaxTotal time.Duration
 	// MaxBodyBytes bounds the request body held for replay. Zero means
 	// DefaultMaxBodyBytes, the same scale as the weigher's peek bound. A body
 	// beyond the bound is not buffered at all: that request is served with the
@@ -44,8 +52,9 @@ type Retry struct {
 	// can pin is bounded whether or not it queues.
 	MaxBodyBytes int
 	// Jitter returns a value in [0, 1) that scales the backoff down to between a
-	// half and the full delay. A nil Jitter uses math/rand/v2, so concurrent
-	// requests do not retry in lockstep.
+	// half and the full delay, and the honoured Retry-After up by up to half.
+	// A nil Jitter uses math/rand/v2, so concurrent requests do not retry in
+	// lockstep.
 	Jitter func() float64
 }
 
@@ -106,6 +115,63 @@ func (r Retry) jitter() float64 {
 		return r.Jitter()
 	}
 	return rand.Float64()
+}
+
+// jitterUp spreads d over [d, d+d/2). It is the stampede control for a wait the
+// provider asked for: the header is a floor, so the wait is never shortened,
+// while simultaneous requests rejected together do not retry at the same
+// instant.
+func jitterUp(d time.Duration, f float64) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	if f < 0 {
+		f = 0
+	}
+	if f >= 1 {
+		f = math.Nextafter(1, 0)
+	}
+	half := d / 2
+	return d + time.Duration(float64(half)*f)
+}
+
+// maxTotal is the whole absorb budget, never negative. Zero means no ceiling.
+func (r Retry) maxTotal() time.Duration {
+	return max(r.MaxTotal, 0)
+}
+
+// retryAfterHeader renders a wait as the whole-seconds Retry-After value a
+// client should use before its own retry, rounded up so the hint never asks for
+// less than slotgate itself would have waited.
+func retryAfterHeader(d time.Duration) string {
+	return strconv.FormatInt(int64(math.Ceil(d.Seconds())), 10)
+}
+
+// nextWait is how long to wait before the next attempt: the jittered
+// exponential backoff, or the provider's Retry-After when that is longer. The
+// header is honoured as a floor rather than a delay of its own, so the wait is
+// never shorter than the provider asked for, and it is spread upward by up to
+// half so a burst of requests rejected together does not retry in lockstep.
+//
+// It is also the wait the client is told to use when this attempt turns out to
+// be the last one slotgate can make, which is why it is computed before the
+// decision to stop.
+func (h *Handler) nextWait(r *http.Request, aw *attemptWriter, attempt int) time.Duration {
+	delay := h.retry.delay(attempt)
+	after, ok := retryAfter(aw.header, time.Now())
+	if !ok || after <= 0 {
+		return delay
+	}
+	if ceiling := h.retry.maxRetryAfter(); after > ceiling {
+		h.logger.Warn("Retry-After exceeds the honoured ceiling", "method", r.Method,
+			"path", r.URL.Path, slog.Int64("retry_after_ms", after.Milliseconds()),
+			slog.Int64("honoured_ms", ceiling.Milliseconds()))
+		after = ceiling
+	}
+	if after = jitterUp(after, h.retry.jitter()); after > delay {
+		return after
+	}
+	return delay
 }
 
 // retryAfterCeiling is the shortest ceiling on a honoured Retry-After. Without

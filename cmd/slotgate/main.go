@@ -187,6 +187,7 @@ func newHandlerWithTransport(upstream *url.URL, transport http.RoundTripper, tab
 		Attempts:  retry.Attempts,
 		BaseDelay: time.Duration(retry.BaseDelayMS) * time.Millisecond,
 		MaxDelay:  time.Duration(retry.MaxDelayMS) * time.Millisecond,
+		MaxTotal:  time.Duration(retry.MaxTotalMS) * time.Millisecond,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
