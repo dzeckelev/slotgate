@@ -232,12 +232,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // The whole absorb window is bounded twice: by the attempt count, and by
 // Retry.MaxTotal measured from the first attempt. The budget is consulted twice
 // per retry, because the client's wait has two parts: the backoff, and the
-// re-admission that follows it, which can take minutes when several requests
-// retry through one outage. A wait that would not fit the remaining budget is
-// not made, and a slot that only came free after the budget ran out is given
-// back rather than used, so a provider outage cannot keep the request past the
-// budget and the client is not left waiting after its own header timeout (issue
-// #32).
+// re-admission that follows it. A wait that would not fit the remaining budget is
+// not made, and a slot that only came free after the budget ran out is given back
+// rather than used, so no attempt starts past the budget. The re-admission itself
+// is not bounded by it: while the retry queues for capacity the answer waits for
+// the slot, bounded only by the client's context, so that path can answer past the
+// budget (issue #32).
 //
 // A request body too large to hold for replay is served with a single attempt
 // and its body streamed untouched, and an honoured Retry-After is clamped to the

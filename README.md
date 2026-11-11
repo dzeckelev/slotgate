@@ -69,17 +69,19 @@ the second bound is the one that matters:
 - `retry.max_total_ms` bounds the whole window, measured from the first upstream
   attempt, including the attempts themselves. The budget is consulted twice per
   retry: a wait that would not fit the remaining budget is not made, and a slot that
-  only came free after the window was spent is given back instead of used. So the
-  request answers within the budget plus one upstream attempt, even when the retry
-  queues for capacity behind another request.
+  only came free after the window was spent is given back unused. So no attempt starts
+  past the budget, and the request answers within the budget plus one upstream attempt
+  — unless the retry itself queued for re-admission, where the answer can arrive past
+  the budget, bounded only by the client's own context.
 
 With the defaults the jittered backoff chain sums to between 70.2 s and 140.4 s
 (400 ms + 800 ms + 1.6 s + 3.2 s + 6.4 s + 12.8 s + 15 s + 15 s + 15 s at the
 half-jitter floor, the uncapped delays up to the 30 s cap at the ceiling), and
 `retry.max_total_ms: 300000` caps the whole window at five minutes however the other
 fields are set. The total time a client waits is that window **plus** its queue wait,
-so keep the sum below OpenCode's `headerTimeout` (900 s in the configuration below):
-five minutes of absorb leaves ten minutes of queue wait.
+including any wait the retry makes for re-admission, so keep the sum below OpenCode's
+`headerTimeout` (900 s in the configuration below): five minutes of absorb leaves ten
+minutes of queue wait.
 
 Two configurations cover the documented cases:
 
@@ -347,7 +349,9 @@ between chunks.
 the queue wait **plus** the absorb window ([The absorb window](#the-absorb-window)),
 and the default window is at most five minutes, which leaves ten minutes of queue wait.
 If `retry.max_total_ms` is raised for a longer outage, raise `headerTimeout` above the
-sum of the two.
+sum of the two. A retry waiting for re-admission is not bounded by the window at all,
+only by `headerTimeout`, so a budget squeezed against the client's timeout shows up as
+a client-side abort rather than as slotgate's own answer.
 
 Do not route a non-DevPass provider through slotgate. A local server such as
 `llamacpp` (`127.0.0.1:9931`) has its own concurrency model and no provider slot

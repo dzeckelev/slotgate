@@ -38,10 +38,12 @@ type Retry struct {
 	// MaxDelay caps the exponential backoff. Zero means no cap.
 	MaxDelay time.Duration
 	// MaxTotal bounds the whole absorb window, measured from the first attempt.
-	// A retry whose wait would not fit the remaining budget is not made, so the
-	// request answers within the budget plus one upstream attempt instead of
-	// retrying through a long outage. Zero means no ceiling, which only an
-	// explicit configuration asks for.
+	// A retry whose wait would not fit the remaining budget is not made, and a
+	// slot that only came free after the window was spent is given back unused,
+	// so no attempt starts past the budget. A retry that queues for re-admission
+	// can answer past the budget: that wait is bounded only by the client's
+	// context. Zero means no ceiling, which only an explicit configuration asks
+	// for.
 	MaxTotal time.Duration
 	// MaxBodyBytes bounds the request body held for replay. Zero means
 	// DefaultMaxBodyBytes, the same scale as the weigher's peek bound. A body

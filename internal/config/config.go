@@ -154,11 +154,13 @@ type Retry struct {
 	MaxDelayMS  int `yaml:"max_delay_ms"`
 	// MaxTotalMS bounds the whole absorb window in milliseconds, measured from
 	// the first upstream attempt. A retry whose wait would not fit the
-	// remaining budget is not made, so the request answers within the budget
-	// plus one upstream attempt even while the provider is down. Zero means no
-	// ceiling, which only an explicit configuration asks for: the documented
-	// default is 300000 (five minutes), which leaves room for a queue wait
-	// inside OpenCode's 900 s header timeout.
+	// remaining budget is not made, and a slot that only came free after the
+	// window was spent is given back unused, so no attempt starts past the
+	// budget. A retry that queues for re-admission can answer past the budget:
+	// that wait is bounded only by the client's context. Zero means no ceiling,
+	// which only an explicit configuration asks for: the documented default is
+	// 300000 (five minutes), which leaves room for a queue wait inside
+	// OpenCode's 900 s header timeout.
 	MaxTotalMS int `yaml:"max_total_ms"`
 }
 

@@ -65,9 +65,9 @@ starts:
 #
 # `max_total_ms` bounds the whole absorb window, measured from the first upstream
 # attempt. A retry whose wait would not fit the remaining budget is not made, and a
-# slot that only came free after the window was spent is given back unused, so the
-# request answers within the budget plus one upstream attempt even when the retry
-# queued for capacity. With the
+# slot that only came free after the window was spent is given back unused, so no
+# attempt starts past the budget; a retry that queues for re-admission can answer
+# past the budget, bounded only by the client's own context. With the
 # defaults below the jittered backoff chain sums to 70-140 s and the ceiling is
 # five minutes; the time a client waits is that window plus its queue wait, so
 # keep the sum under OpenCode's headerTimeout (900 s covers the default five

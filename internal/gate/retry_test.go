@@ -1974,10 +1974,14 @@ func TestDefaultRetryChainIsMinutes(t *testing.T) {
 }
 
 // TestRetryBudgetCoversTheReacquireWait closes the gap between the two parts of
-// a retried request's wait: the backoff and the re-admission that follows it.
-// The wait fits the budget, but the slot only comes free long after it, so the
-// request must answer when the window is spent instead of issuing another
-// attempt and overrunning the documented bound by the whole re-acquire wait.
+// a retried request's wait: the backoff and the re-admission that follows it. The
+// wait fits the budget, but the slot only comes free long after it, so the
+// request must answer when the window is spent instead of issuing another attempt.
+//
+// What the budget does not bound is the re-admission itself: as the exact answer
+// time below shows, the client waits for the slot and answers past the budget. The
+// guarantee is that no attempt starts past it, and that the slot comes back unused
+// rather than being spent on an attempt the window no longer covers.
 func TestRetryBudgetCoversTheReacquireWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const budget = 10 * time.Second
@@ -2051,9 +2055,10 @@ func TestRetryBudgetCoversTheReacquireWait(t *testing.T) {
 		}
 		// The wait is the 1s backoff plus the 11s the slot stayed busy, and not
 		// a moment more: the answer lands at the re-acquire, not after another
-		// attempt. The fake clock makes that exact.
+		// attempt. It is therefore past the 10s budget, which does not bound
+		// this wait. The fake clock makes that exact.
 		if want := time.Second + budget + time.Second; got.took != want {
-			t.Errorf("the request answered after %v, want %v: the spent budget ends the request at the re-acquire", got.took, want)
+			t.Errorf("the request answered after %v, want %v: the slot is waited for and the spent budget ends the request at the re-acquire", got.took, want)
 		}
 		assertSlotgateFailure(t, got.rec, "slotgate_retry_budget_exhausted", 1)
 		if hint := got.rec.Header().Get("Retry-After"); hint != "" {
