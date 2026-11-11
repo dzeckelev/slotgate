@@ -460,3 +460,37 @@ func TestValidateUpstreamAcceptsHttpAndHttps(t *testing.T) {
 		}
 	}
 }
+
+// TestRetryDefaultsSizeTheAbsorbWindow pins the issue #32 defaults: the attempt
+// count is the cap, the capped backoff chain sums to minutes, and the total
+// absorb budget is the ceiling that keeps slotgate answering inside OpenCode's
+// 900 s header timeout.
+func TestRetryDefaultsSizeTheAbsorbWindow(t *testing.T) {
+	clearEnv(t)
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := Retry{Attempts: MaxRetryAttempts, BaseDelayMS: 800, MaxDelayMS: 30000, MaxTotalMS: 300000}
+	if got := cfg.Retry; got != want {
+		t.Errorf("default retry = %+v, want %+v", got, want)
+	}
+}
+
+// TestLoadRetryMaxTotal keeps the absorb ceiling configurable: it is read from
+// the file, and a negative value is rejected like the other delays.
+func TestLoadRetryMaxTotal(t *testing.T) {
+	clearEnv(t)
+	cfg, err := Load(writeConfig(t, "retry: {max_total_ms: 600000}\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got, want := cfg.Retry.MaxTotalMS, 600000; got != want {
+		t.Errorf("Retry.MaxTotalMS = %d, want %d", got, want)
+	}
+
+	clearEnv(t)
+	if _, err := Load(writeConfig(t, "retry: {max_total_ms: -1}\n")); err == nil || !strings.Contains(err.Error(), "retry delays") {
+		t.Fatalf("Load with max_total_ms -1 = %v, want an error about retry delays", err)
+	}
+}

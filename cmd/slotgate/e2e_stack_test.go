@@ -20,10 +20,10 @@
 // A criterion stated as elapsed time runs inside a synctest bubble on the
 // in-memory network: the clock is fake, so the measurement is exact and costs no
 // real time. That covers the ten rounds of criterion 1, the honoured Retry-After
-// of criterion 8 and the ten-minute queue wait of criterion 7. The one criterion
-// that states a real-world deadline — criterion 4's one-second slot release —
-// runs on the real clock against a loopback front, because a fake clock cannot
-// prove it.
+// of criterion 8, the ten-minute queue wait of criterion 7 and both bounds of the
+// long-outage criterion 9. The one criterion that states a real-world deadline —
+// criterion 4's one-second slot release — runs on the real clock against a
+// loopback front, because a fake clock cannot prove it.
 //
 // # The criteria
 //
@@ -36,6 +36,8 @@
 //  7. ten-minute queue wait ........... TestQueuedRequestSucceedsAfterTenMinutes
 //  8. absorbed 429 and Retry-After .... TestInjected429NeverReachesTheClient and
 //     TestRetryAfterIsRespected
+//  9. long outage, bounded window ... TestIntermittentOutageIsAbsorbedWithoutAClientError
+//     and TestAbsorbWindowIsBoundedBeforeTheClientTimeout (issue #32)
 //
 // Run it with:
 //
@@ -91,7 +93,8 @@ type spec struct {
 	// documented 20 starts per minute with burst 8.
 	Starts config.Starts
 	// Retry overrides the internal retry policy when non-nil. Nil keeps the
-	// documented defaults of the loaded configuration (3 attempts).
+	// documented defaults of the loaded configuration (10 attempts, a 5 min
+	// absorb window).
 	Retry *config.Retry
 	// Capacity overrides the slot budget. Zero keeps the documented 5.
 	Capacity float64

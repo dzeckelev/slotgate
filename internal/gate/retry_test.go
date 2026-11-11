@@ -1736,3 +1736,239 @@ func TestBackgroundRetryWaitsBehindPrimaries(t *testing.T) {
 		}
 	})
 }
+
+// TestRetryAbsorbsALongOutage is the acceptance case of issue #32: an upstream
+// that fails intermittently for tens of seconds, with a mix of capacity
+// rejections and server errors, must not reach the client at all. The policy is
+// the documented default one (10 attempts, 800 ms base, 30 s cap, 5 min budget),
+// and jitter is pinned to zero so the wait is exactly the half-delay chain.
+func TestRetryAbsorbsALongOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{
+				{Status: http.StatusTooManyRequests},
+				{Status: http.StatusServiceUnavailable},
+				{Status: http.StatusTooManyRequests},
+				{Status: http.StatusInternalServerError},
+				{Status: http.StatusTooManyRequests},
+				{Status: http.StatusBadGateway},
+			},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry: Retry{
+				Attempts:  10,
+				BaseDelay: 800 * time.Millisecond,
+				MaxDelay:  30 * time.Second,
+				MaxTotal:  5 * time.Minute,
+				Jitter:    func() float64 { return 0 },
+			},
+		})
+
+		start := time.Now()
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+		took := time.Since(start)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("client status = %d, want %d: the outage must be absorbed; body %q", rec.Code, http.StatusOK, rec.Body.String())
+		}
+		if got, want := len(u.Events()), 7; got != want {
+			t.Errorf("upstream attempts = %d, want %d (six failures then the answer)", got, want)
+		}
+		// The jittered chain is 400ms + 800ms + 1.6s + 3.2s + 6.4s + 12.8s.
+		const want = 25*time.Second + 200*time.Millisecond
+		if took < want {
+			t.Errorf("the absorbed outage lasted %v, want at least the %v backoff chain", took, want)
+		}
+		if took > 30*time.Second {
+			t.Errorf("the absorbed outage lasted %v, want it inside the 30s backoff chain", took)
+		}
+	})
+}
+
+// TestRetryBudgetBoundsTheAbsorbWindow is the second acceptance case: a provider
+// that never recovers must not keep the request for longer than retry.max_total,
+// and the answer must carry the wait the client should use instead of slotgate
+// retrying into the same outage.
+func TestRetryBudgetBoundsTheAbsorbWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const budget = 30 * time.Second
+		faults := make([]upstreamtest.Fault, 10)
+		for i := range faults {
+			faults[i] = upstreamtest.Fault{Status: http.StatusServiceUnavailable}
+		}
+		u := upstreamtest.New(t, upstreamtest.Options{Limit: 5, Chunks: 1, Faults: faults})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry: Retry{
+				Attempts:  10,
+				BaseDelay: 800 * time.Millisecond,
+				MaxDelay:  30 * time.Second,
+				MaxTotal:  budget,
+				Jitter:    func() float64 { return 0 },
+			},
+		})
+
+		start := time.Now()
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+		took := time.Since(start)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("client status = %d, want %d once the budget is spent", rec.Code, http.StatusServiceUnavailable)
+		}
+		if took > budget {
+			t.Errorf("the request answered after %v, want it inside the %v absorb budget", took, budget)
+		}
+		// Six waits fit the budget (25.2s); the seventh, the capped 15s
+		// backoff, does not fit the 4.8s that are left.
+		if got, want := len(u.Events()), 7; got != want {
+			t.Errorf("upstream attempts = %d, want %d: the budget stops the chain", got, want)
+		}
+		assertSlotgateFailure(t, rec, "slotgate_retry_budget_exhausted", 7)
+		// The next wait would be the capped 30s backoff, halved by the
+		// pinned jitter: 15s, which does not fit the 4.8s left.
+		if got, want := rec.Header().Get("Retry-After"), "15"; got != want {
+			t.Errorf("Retry-After on the budget answer = %q, want %q: the wait slotgate could not serve", got, want)
+		}
+	})
+}
+
+// TestRetryBudgetStopsBeforeAnUnservableRetryAfter keeps a provider-asked wait
+// inside the budget instead of doubling it: a Retry-After longer than the whole
+// absorb window is not slept, and it becomes the client's hint so the client's
+// own retry follows the provider's cadence.
+func TestRetryBudgetStopsBeforeAnUnservableRetryAfter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{{Status: http.StatusTooManyRequests, RetryAfter: time.Minute}},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			Retry: Retry{
+				Attempts:  10,
+				BaseDelay: time.Millisecond,
+				MaxDelay:  time.Second,
+				MaxTotal:  30 * time.Second,
+				Jitter:    func() float64 { return 0 },
+			},
+		})
+
+		start := time.Now()
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+		took := time.Since(start)
+
+		assertSlotgateFailure(t, rec, "slotgate_retry_budget_exhausted", 1)
+		if got, want := rec.Header().Get("Retry-After"), "60"; got != want {
+			t.Errorf("Retry-After on the answer = %q, want the provider's %q", got, want)
+		}
+		if took > time.Second {
+			t.Errorf("the request answered after %v, want it immediate: a minute-long wait does not fit a 30s budget", took)
+		}
+	})
+}
+
+// TestNextWaitJittersRetryAfterUp pins the stampede rule for a provider-asked
+// wait: the header is a floor, so the wait is never shortened, and jitter only
+// spreads it upward. A longer backoff still wins.
+func TestNextWaitJittersRetryAfterUp(t *testing.T) {
+	tests := []struct {
+		name  string
+		retry Retry
+		want  time.Duration
+	}{
+		{name: "no jitter honours the header exactly", retry: Retry{BaseDelay: time.Nanosecond, Jitter: func() float64 { return 0 }}, want: 10 * time.Second},
+		{name: "half jitter adds a quarter", retry: Retry{BaseDelay: time.Nanosecond, Jitter: func() float64 { return 0.5 }}, want: 12*time.Second + 500*time.Millisecond},
+		{name: "full jitter adds a half", retry: Retry{BaseDelay: time.Nanosecond, Jitter: func() float64 { return 0.999 }}, want: 10*time.Second + 4995*time.Millisecond},
+		{name: "a longer backoff wins", retry: Retry{BaseDelay: 40 * time.Second, Jitter: func() float64 { return 0 }}, want: 20 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			aw := newAttemptWriter(httptest.NewRecorder())
+			aw.Header().Set("Retry-After", "10")
+			h := New(Options{Logger: slog.New(slog.DiscardHandler), Retry: tc.retry})
+			r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			if got := h.nextWait(r, aw, 1); got != tc.want {
+				t.Errorf("nextWait(attempt 1) with jitter %v = %v, want %v", tc.retry.jitter(), got, tc.want)
+			}
+		})
+	}
+}
+
+// TestExhaustedFailureCarriesTheNextWaitHint pins the final-failure shape of
+// issue #32: when the attempts run out the client still gets one well-formed
+// error, now with the wait that would have preceded the next attempt, so
+// OpenCode's own retry follows the provider cadence instead of retrying at once.
+func TestExhaustedFailureCarriesTheNextWaitHint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := upstreamtest.New(t, upstreamtest.Options{
+			Limit:  5,
+			Chunks: 1,
+			Faults: []upstreamtest.Fault{
+				{Status: http.StatusServiceUnavailable},
+				{Status: http.StatusServiceUnavailable},
+			},
+		})
+		base, err := url.Parse(u.URL())
+		if err != nil {
+			t.Fatalf("parse upstream URL: %v", err)
+		}
+		h := New(Options{
+			Proxy:  proxy.New(proxy.Config{Upstream: base, Transport: u.Client().Transport}),
+			Logger: slog.New(slog.DiscardHandler),
+			// Jitter 0 halves the delays: 2s before the second attempt, and 4s
+			// is the wait the client is told about.
+			Retry: Retry{Attempts: 2, BaseDelay: 4 * time.Second, Jitter: func() float64 { return 0 }},
+		})
+
+		rec := do(t, h, `{"model":"glm-5.3:dev"}`)
+
+		assertSlotgateFailure(t, rec, "slotgate_retries_exhausted", 2)
+		if got, want := rec.Header().Get("Retry-After"), "4"; got != want {
+			t.Errorf("Retry-After on the exhausted answer = %q, want %q", got, want)
+		}
+	})
+}
+
+// TestDefaultRetryChainIsMinutes pins the arithmetic the README documents: the
+// documented default policy spends 70.2 s of backoff at the jitter floor and
+// 140.4 s at its ceiling, which is the absorb window a provider outage gets
+// before the five minute budget is even consulted.
+func TestDefaultRetryChainIsMinutes(t *testing.T) {
+	policy := Retry{Attempts: 10, BaseDelay: 800 * time.Millisecond, MaxDelay: 30 * time.Second, MaxTotal: 5 * time.Minute}
+	sum := func(f float64) time.Duration {
+		policy.Jitter = func() float64 { return f }
+		var total time.Duration
+		for retry := 1; retry < policy.attempts(); retry++ {
+			total += policy.delay(retry)
+		}
+		return total
+	}
+	if got, want := sum(0), 70*time.Second+200*time.Millisecond; got != want {
+		t.Errorf("default backoff chain at the jitter floor = %v, want %v", got, want)
+	}
+	if got := sum(0.999); got < 140*time.Second || got > 140*time.Second+400*time.Millisecond {
+		t.Errorf("default backoff chain at the jitter ceiling = %v, want about %v", got, 140*time.Second+400*time.Millisecond)
+	}
+	if got := sum(0); got > policy.MaxTotal {
+		t.Errorf("default backoff chain = %v, want it inside the %v absorb budget", got, policy.MaxTotal)
+	}
+}

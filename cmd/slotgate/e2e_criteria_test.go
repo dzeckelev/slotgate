@@ -613,9 +613,12 @@ func TestRetryAfterIsRespected(t *testing.T) {
 		if elapsed < after {
 			t.Errorf("the retry waited %v, want at least the Retry-After of %v; observed %s", elapsed, after, s.observed(t))
 		}
-		if elapsed > after+time.Second {
-			t.Errorf("the retry waited %v, want about the Retry-After of %v: the backoff must not be added on top; observed %s",
-				elapsed, after, s.observed(t))
+		// The honoured wait is spread upward by up to half, so a burst of
+		// rejections does not retry in lockstep; the backoff is not added on
+		// top of it.
+		if limit := after + after/2 + 100*time.Millisecond; elapsed > limit {
+			t.Errorf("the retry waited %v, want at most the Retry-After of %v plus its half-jitter spread of %v; observed %s",
+				elapsed, after, limit, s.observed(t))
 		}
 		if got, want := s.attempts(), []int{2}; !slices.Equal(got, want) {
 			t.Errorf("logged attempts = %v, want %v; observed %s", got, want, s.observed(t))
@@ -692,6 +695,117 @@ func TestRequestLogCarriesTheObservabilityContract(t *testing.T) {
 		// contract: slotgate passes the key through without looking at it.
 		if got := s.up.LastEvent(t).Header.Get("Authorization"); got != token {
 			t.Errorf("upstream Authorization header = %q, want the client's %q forwarded verbatim", got, token)
+		}
+	})
+}
+
+// TestIntermittentOutageIsAbsorbedWithoutAClientError is issue #32's first
+// acceptance criterion, driven through the binary's own defaults: the double
+// fails intermittently for tens of seconds with the provider's capacity
+// rejection and its burst-time server errors, and the client still receives one
+// clean streamed 200. No configuration is overridden, so the documented retry
+// budget is what absorbs the outage.
+func TestIntermittentOutageIsAbsorbedWithoutAClientError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newStack(t, spec{
+			Double: upstreamtest.Options{
+				Limit:   slotCapacity,
+				Weights: map[string]float64{heavyModel: heavyWeight},
+				Chunks:  2,
+				Faults: []upstreamtest.Fault{
+					{Status: http.StatusTooManyRequests},
+					{Status: http.StatusServiceUnavailable},
+					{Status: http.StatusTooManyRequests},
+					{Status: http.StatusInternalServerError},
+					{Status: http.StatusTooManyRequests},
+					{Status: http.StatusBadGateway},
+				},
+			},
+		})
+
+		start := time.Now()
+		r := <-s.post(s.client, heavyModel)
+		elapsed := time.Since(start)
+
+		if r.err != nil || r.status != http.StatusOK {
+			t.Fatalf("request through a %v outage = %v (status %d), want a streamed 200: the client must never see the provider's failures; observed %s",
+				elapsed, r.err, r.status, s.observed(t))
+		}
+		if !strings.Contains(string(r.body), upstreamtest.SSEPayload(0)) {
+			t.Errorf("client body = %q, want the streamed payload %q", r.body, upstreamtest.SSEPayload(0))
+		}
+		if got, want := s.attempts(), []int{7}; !slices.Equal(got, want) {
+			t.Errorf("logged attempts = %v, want %v (six absorbed failures then the answer); observed %s", got, want, s.observed(t))
+		}
+		// The default chain waits between 25.2s and 50.4s, depending on the
+		// jitter: tens of seconds of provider outage, absorbed rather than
+		// surfaced.
+		if elapsed < 20*time.Second {
+			t.Errorf("the outage was absorbed in %v, want the documented backoff chain to last tens of seconds; observed %s",
+				elapsed, s.observed(t))
+		}
+		if elapsed > 55*time.Second {
+			t.Errorf("the outage was absorbed in %v, want it inside the 50.4s capped backoff chain; observed %s",
+				elapsed, s.observed(t))
+		}
+		if got := s.up.Stats().Rejected; got != 0 {
+			t.Errorf("provider slot rejections = %d, want 0: the 429s are injected faults, not ledger rejections; observed %s",
+				got, s.observed(t))
+		}
+	})
+}
+
+// TestAbsorbWindowIsBoundedBeforeTheClientTimeout is issue #32's second
+// acceptance criterion: a provider that never recovers cannot hold the client
+// past retry.max_total_ms, and the answer arrives well inside the 900 s header
+// timeout OpenCode is configured with (README section "Point OpenCode at
+// slotgate"). The clock is fake, so both bounds are measured exactly.
+func TestAbsorbWindowIsBoundedBeforeTheClientTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			// openCodeHeaderTimeout is the client's own patience, from README
+			// section "Point OpenCode at slotgate".
+			openCodeHeaderTimeout = 900 * time.Second
+			budget                = 60 * time.Second
+		)
+		faults := make([]upstreamtest.Fault, 20)
+		for i := range faults {
+			faults[i] = upstreamtest.Fault{Status: http.StatusServiceUnavailable}
+		}
+		s := newStack(t, spec{
+			Double: upstreamtest.Options{
+				Limit:   slotCapacity,
+				Weights: map[string]float64{heavyModel: heavyWeight},
+				Chunks:  1,
+				Faults:  faults,
+			},
+			Retry: &config.Retry{Attempts: 10, BaseDelayMS: 800, MaxDelayMS: 30000, MaxTotalMS: int(budget.Milliseconds())},
+		})
+
+		// The client waits exactly as long as OpenCode does, so a request that
+		// overran the absorb budget would fail here as a timeout instead of as
+		// slotgate's own answer.
+		ctx, cancel := context.WithTimeout(context.Background(), openCodeHeaderTimeout)
+		defer cancel()
+		start := time.Now()
+		r := <-s.postContext(ctx, s.client, heavyModel)
+		elapsed := time.Since(start)
+
+		if r.err != nil {
+			t.Fatalf("request through a permanent outage = %v, want slotgate's own answer inside the absorb budget; observed %s",
+				r.err, s.observed(t))
+		}
+		if r.status != http.StatusServiceUnavailable {
+			t.Errorf("client status = %d, want the provider's %d once the budget is spent; observed %s",
+				r.status, http.StatusServiceUnavailable, s.observed(t))
+		}
+		if elapsed > budget {
+			t.Errorf("the request answered after %v, want it inside the %v absorb budget; observed %s",
+				elapsed, budget, s.observed(t))
+		}
+		if elapsed >= openCodeHeaderTimeout {
+			t.Errorf("the request answered after %v, want it before the client's %v header timeout; observed %s",
+				elapsed, openCodeHeaderTimeout, s.observed(t))
 		}
 	})
 }
