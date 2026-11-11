@@ -169,8 +169,12 @@ type Fault struct {
 	// FirstEvent, when set, serves a 200 text/event-stream response whose
 	// first event is these bytes verbatim, followed by the normal chunks. It
 	// is how a test reproduces a provider that opens the stream and then sends
-	// an error object or garbage as its first event (issue #38). Status is
-	// ignored for such a fault: the response is always the 200 stream.
+	// an error object or garbage as its first event (issue #38).
+	//
+	// It takes precedence over Status: a fault that sets both is still served
+	// as the 200 stream, because a stream is never a rejection, and the
+	// request is charged a slot like any other admitted one. Leave Status unset
+	// when a test only needs the stream shape.
 	FirstEvent string
 }
 
@@ -490,9 +494,11 @@ func (b *behaviour) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// A 429 fault stands in for the provider rejecting a request it never
 	// charged, so it is consumed before the slot rule. Anything else is an
-	// answer to a request the provider did admit.
+	// answer to a request the provider did admit. A FirstEvent fault is a 200
+	// stream, so it is never a rejection: it wins over Status and is served
+	// after the slot is charged, which is why the condition below excludes it.
 	fault, hasFault := b.nextFault()
-	if hasFault && fault.Status == http.StatusTooManyRequests {
+	if hasFault && fault.Status == http.StatusTooManyRequests && fault.FirstEvent == "" {
 		b.serveFault(w, ev, fault)
 		return
 	}

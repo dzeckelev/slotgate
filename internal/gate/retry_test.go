@@ -862,6 +862,16 @@ func TestValidFirstEvent(t *testing.T) {
 		{name: "no data line", event: "event: ping\n\n", want: false},
 		{name: "empty data", event: "data:\n\n", want: false},
 		{name: "crlf", event: "data: {\"ok\":true}\r\n\r\n", want: true},
+		// SSE lets every line end with CRLF, LF or CR, so a blank line is any
+		// two of those. A mixed-ending stream is spec-legal and must not be
+		// buffered to the bound and rejected.
+		{name: "lf data, crlf blank line", event: "data: {\"ok\":true}\n\r\n", want: true},
+		{name: "lf data, cr blank line", event: "data: {\"ok\":true}\n\r", want: true},
+		{name: "crlf data, lf blank line", event: "data: {\"ok\":true}\r\n\n", want: true},
+		{name: "crlf data, cr blank line", event: "data: {\"ok\":true}\r\n\r", want: true},
+		{name: "cr data, crlf blank line", event: "data: {\"ok\":true}\r\r\n", want: true},
+		{name: "cr only framing", event: "data: {\"ok\":true}\r\r", want: true},
+		{name: "cr framed multi line json", event: "data: {\"ok\":\rdata: true}\r\r", want: true},
 		{name: "multi line json", event: "data: {\"ok\":\ndata: true}\n\n", want: true},
 	}
 	for _, tc := range tests {
@@ -995,6 +1005,62 @@ func TestSSEGateHandlesSplitFirstEvent(t *testing.T) {
 	}
 	if got := aw.body.Len(); got != 0 {
 		t.Errorf("held bytes after the commit = %d, want 0: nothing is buffered past the first event", got)
+	}
+}
+
+// TestTerminatorEnd pins the blank-line set: every combination of CRLF, LF and
+// CR line endings ends an event, and a lone "\r\n" does not.
+func TestTerminatorEnd(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want int
+	}{
+		{name: "lf lf", in: "data: x\n\n", want: 9},
+		{name: "crlf crlf", in: "data: x\r\n\r\n", want: 11},
+		{name: "lf crlf", in: "data: x\n\r\n", want: 10},
+		{name: "lf cr", in: "data: x\n\r", want: 9},
+		{name: "crlf lf", in: "data: x\r\n\n", want: 10},
+		{name: "crlf cr", in: "data: x\r\n\r", want: 10},
+		{name: "cr crlf", in: "data: x\r\r\n", want: 10},
+		{name: "cr cr", in: "data: x\r\r", want: 9},
+		{name: "single crlf is not a blank line", in: "data: x\r\n", want: -1},
+		{name: "single lf is not a blank line", in: "data: x\n", want: -1},
+		{name: "no terminator", in: "data: x", want: -1},
+		// The CRLF after the first data line is not a blank line; the blank line
+		// after the second one ends the event.
+		{name: "earliest wins", in: "data: x\r\ndata: y\n\n", want: 18},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := terminatorEnd([]byte(tc.in)); got != tc.want {
+				t.Errorf("terminatorEnd(%q) = %d, want %d", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSSEGateAcceptsMixedLineEndings is the regression the reviewer described: a
+// spec-legal stream whose data lines end with LF and whose blank line ends with
+// CRLF must commit on its first event, not buffer to the bound and fail.
+func TestSSEGateAcceptsMixedLineEndings(t *testing.T) {
+	first := "data: {\"choices\":[{\"delta\":{}}]}\n\r\n"
+	rest := "data: {\"choices\":[{\"delta\":{}}]}\n\n"
+	whole := first + rest
+
+	rec := httptest.NewRecorder()
+	aw := newAttemptWriter(rec)
+	aw.Header().Set("Content-Type", "text/event-stream")
+	aw.WriteHeader(http.StatusOK)
+	if _, err := aw.Write([]byte(whole)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	if aw.gateFailed || !aw.committed {
+		t.Fatalf("committed = %v, gateFailed = %v; want a mixed-ending stream committed on its first event", aw.committed, aw.gateFailed)
+	}
+	if got := rec.Body.String(); got != whole {
+		t.Errorf("client body = %q, want the provider's bytes %q", got, whole)
 	}
 }
 

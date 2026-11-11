@@ -720,6 +720,35 @@ func TestFirstEventFault(t *testing.T) {
 	}
 }
 
+// TestFirstEventBeatsARejectionStatus pins the fault precedence: a FirstEvent
+// fault is a 200 stream, so it is served even when Status is set, rather than
+// being consumed as a 429 rejection before the stream branch (reviewer note on
+// PR #39).
+func TestFirstEventBeatsARejectionStatus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := New(t, Options{Limit: 5, Chunks: 1, Faults: []Fault{{
+			Status:     http.StatusTooManyRequests,
+			FirstEvent: ErrorFirstEvent,
+		}}})
+		status, header, body := post(t, u.Client(), u.URL(), "glm-5.3:dev")
+		if got, want := status, http.StatusOK; got != want {
+			t.Fatalf("status = %d, want %d: FirstEvent wins over a rejection status", got, want)
+		}
+		if got, want := header.Get("Content-Type"), "text/event-stream"; got != want {
+			t.Errorf("Content-Type = %q, want %q", got, want)
+		}
+		if !strings.HasPrefix(body, ErrorFirstEvent) {
+			t.Errorf("body = %q, want it to start with the fault's first event %q", body, ErrorFirstEvent)
+		}
+		if got, want := u.Stats().Rejected, 0; got != want {
+			t.Errorf("Stats().Rejected = %d, want %d: a stream fault is not a slot rejection", got, want)
+		}
+		if got, want := u.Stats().Accepted, 1; got != want {
+			t.Errorf("Stats().Accepted = %d, want %d: the stream held its slot", got, want)
+		}
+	})
+}
+
 func TestFailureBodyMatchesProvider(t *testing.T) {
 	got := FailureBody(5, 2, 4, "interactive", 2)
 	want := `{"error":{"code":"concurrency_limit_exceeded","limit":5,"limit_hits":2,` +

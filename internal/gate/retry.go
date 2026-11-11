@@ -534,12 +534,11 @@ func (w *attemptWriter) abortGate() {
 
 // sseEventEnd returns the number of bytes of p that complete the first SSE
 // event whose terminator starts in prefix (which may hold part of it) and ends
-// in p, or -1 when p does not complete an event. Both line endings are
-// accepted, because a provider may use CRLF.
+// in p, or -1 when p does not complete an event.
 func sseEventEnd(prefix, p []byte) int {
 	// A terminator can straddle the boundary only through the last three bytes
-	// of the prefix: "\r\n\r\n" is the longest. It is checked first, because a
-	// later terminator inside p belongs to a later event.
+	// of the prefix: the longest blank line is four bytes. It is checked first,
+	// because a later terminator inside p belongs to a later event.
 	const overlap = 3
 	if len(prefix) > 0 {
 		tail := prefix[max(len(prefix)-overlap, 0):]
@@ -554,16 +553,37 @@ func sseEventEnd(prefix, p []byte) int {
 }
 
 // terminatorEnd returns the length of the first complete blank line in b, or -1.
+//
+// The WhatWG event-stream grammar lets every line end with CRLF, LF or CR, so the
+// blank line that dispatches an event is any two of those in sequence. Matching
+// only "\n\n" and "\r\n\r\n" would leave a spec-legal mixed-ending stream (for
+// example a data line ending in LF and a blank line ending in CRLF) without an
+// event end, which the gate would then buffer to its bound and reject.
 func terminatorEnd(b []byte) int {
-	lf := bytes.Index(b, []byte("\n\n"))
-	crlf := bytes.Index(b, []byte("\r\n\r\n"))
-	switch {
-	case crlf >= 0 && (lf < 0 || crlf < lf):
-		return crlf + 4
-	case lf >= 0:
-		return lf + 2
+	for i := range b {
+		for _, term := range sseTerminators {
+			if bytes.HasPrefix(b[i:], term) {
+				return i + len(term)
+			}
+		}
 	}
 	return -1
+}
+
+// sseTerminators is the complete set of blank lines that end an SSE event. Each
+// entry is two line endings in sequence, and the longest is listed first at its
+// own position so a longer blank line is never cut short by a shorter prefix of
+// it. The set is closed: a bare "\r\n" is one line ending, not a blank line, and
+// CR followed by LF cannot be told apart from that CRLF, so it needs no entry.
+var sseTerminators = [...][]byte{
+	[]byte("\r\n\r\n"),
+	[]byte("\r\n\r"),
+	[]byte("\r\n\n"),
+	[]byte("\r\r\n"),
+	[]byte("\r\r"),
+	[]byte("\n\r\n"),
+	[]byte("\n\r"),
+	[]byte("\n\n"),
 }
 
 // validFirstEvent reports whether an SSE event is proof that the stream is a
@@ -573,8 +593,7 @@ func terminatorEnd(b []byte) int {
 // one".
 func validFirstEvent(event []byte) bool {
 	var data bytes.Buffer
-	for line := range bytes.SplitSeq(event, []byte("\n")) {
-		line = bytes.TrimSuffix(line, []byte("\r"))
+	for _, line := range sseLines(event) {
 		value, ok := bytes.CutPrefix(line, []byte("data:"))
 		if !ok {
 			continue
@@ -614,6 +633,27 @@ func validFirstEvent(event []byte) bool {
 		return false
 	}
 	return true
+}
+
+// sseLines splits an event into its lines. SSE ends a line with CRLF, LF or CR,
+// so all three are accepted, and the final line needs no ending at all.
+func sseLines(event []byte) [][]byte {
+	lines := make([][]byte, 0, 2)
+	start := 0
+	for i := 0; i < len(event); i++ {
+		switch event[i] {
+		case '\r':
+			lines = append(lines, event[start:i])
+			if i+1 < len(event) && event[i+1] == '\n' {
+				i++
+			}
+			start = i + 1
+		case '\n':
+			lines = append(lines, event[start:i])
+			start = i + 1
+		}
+	}
+	return append(lines, event[start:])
 }
 
 // hasChoice reports whether a decoded event object carries model output, which
