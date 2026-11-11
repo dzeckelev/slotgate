@@ -48,7 +48,7 @@ func Defaults() Config {
 		},
 		DefaultWeight: 1,
 		Starts:        Starts{PerMinute: 20, Burst: 8},
-		Retry:         Retry{Attempts: 3, BaseDelayMS: 800, MaxDelayMS: 15000},
+		Retry:         Retry{Attempts: 10, BaseDelayMS: 800, MaxDelayMS: 30000, MaxTotalMS: 300000},
 		Admission:     Admission{StarvationMS: 30000},
 		HoldWarnMS:    900000,
 		Log:           Log{Format: "text", Level: "info"},
@@ -143,10 +143,23 @@ type Starts struct {
 const MaxRetryAttempts = 10
 
 // Retry configures internal retries on 429/5xx.
+//
+// The defaults are sized so the absorb window is minutes rather than seconds:
+// with 10 attempts, an 800 ms base and a 30 s cap the jittered backoff chain
+// sums to between 70 s and 140 s, and MaxTotalMS bounds the whole window at five
+// minutes whatever the other fields say (issue #32).
 type Retry struct {
 	Attempts    int `yaml:"attempts"`
 	BaseDelayMS int `yaml:"base_delay_ms"`
 	MaxDelayMS  int `yaml:"max_delay_ms"`
+	// MaxTotalMS bounds the whole absorb window in milliseconds, measured from
+	// the first upstream attempt. A retry whose wait would not fit the
+	// remaining budget is not made, so the request answers within the budget
+	// plus one upstream attempt even while the provider is down. Zero means no
+	// ceiling, which only an explicit configuration asks for: the documented
+	// default is 300000 (five minutes), which leaves room for a queue wait
+	// inside OpenCode's 900 s header timeout.
+	MaxTotalMS int `yaml:"max_total_ms"`
 }
 
 // Admission configures out-of-order admission behaviour.
@@ -261,7 +274,7 @@ func (c Config) Validate() error {
 	if c.Retry.Attempts < 1 || c.Retry.Attempts > MaxRetryAttempts {
 		return fmt.Errorf("retry.attempts must be between 1 and %d, got %d", MaxRetryAttempts, c.Retry.Attempts)
 	}
-	if c.Retry.BaseDelayMS < 0 || c.Retry.MaxDelayMS < 0 {
+	if c.Retry.BaseDelayMS < 0 || c.Retry.MaxDelayMS < 0 || c.Retry.MaxTotalMS < 0 {
 		return errors.New("retry delays must be >= 0")
 	}
 	if c.Admission.StarvationMS < 0 || c.HoldWarnMS < 0 {
