@@ -6,11 +6,14 @@ Local weighted-concurrency gate in front of an OpenAI-compatible provider
 Contributors: read [AGENTS.md](AGENTS.md) and the repository conventions in
 [docs/go-style.md](docs/go-style.md) before changing code.
 
-Status: **scaffold only.** The listener, config loader, graceful shutdown, the
+Status: **working, in daily use.** The listener, config loader, graceful shutdown, the
 pass-through streaming proxy, the request-start token bucket (`internal/limiter`), the
 process-wide weighted slot budget (`limiter.Pool`) with out-of-order admission and the
 starvation guard, model-weight extraction from the request body, internal retries with
-429 calibration, and the `/healthz` + `/slots` observability surface exist.
+429 calibration and the bounded absorb window, the SSE first-event gate, the hold
+watchdog, and the `/healthz` + `/slots` observability surface are implemented and
+covered by the acceptance suite of RESEARCH.md section 9
+(`cmd/slotgate/e2e_criteria_test.go`).
 
 ## Build and run
 
